@@ -6,6 +6,7 @@ import express from 'express';
 import logger from './logger.js';
 import { ServiceSingleton } from './ServiceSingleton.js';
 import { KeepAliveService } from './Service/KeepAliveService.js';
+import { ClockSyncService } from './Service/ClockSyncService.js';
 import printersRouter from './Routes/printers.js';
 import serviceRouter from './Routes/service.js';
 import { corsMiddleware } from './Middleware/cors.js';
@@ -48,6 +49,7 @@ async function main() {
 
   const service = new ServiceSingleton();
   const keepAlive = new KeepAliveService(service);
+  const clockSync = new ClockSyncService(service, service.configOptions.ClockSync);
 
   const app = express();
 
@@ -142,6 +144,7 @@ async function main() {
   service.setup().then(() => {
     logger.info(`Service ready. Printers found: ${Object.keys(service.printers).length}`);
     keepAlive.start();
+    clockSync.start();
   }).catch(err => {
     logger.error(`Service setup failed: ${err.message}`);
     service._isReady = true;
@@ -150,11 +153,13 @@ async function main() {
   process.on('SIGINT', () => {
     logger.info('Shutting down...');
     keepAlive.stop();
+    clockSync.stop();
     process.exit(0);
   });
   process.on('SIGTERM', () => {
     logger.info('Shutting down...');
     keepAlive.stop();
+    clockSync.stop();
     process.exit(0);
   });
 }

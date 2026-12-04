@@ -410,6 +410,37 @@ USB-to-RS232 adapter appears as `/dev/ttyUSB0` (FTDI chipsets are the safest
 choice — the port must report a `vendorId`/`manufacturer` or auto-detection
 skips it).
 
+### Printer clocks (daily check)
+
+Datecs P/C printers (FP-700, FP-800, FP-2000…) have no daylight-saving
+handling: after every switch they print receipts an hour off until someone sets
+them, and they drift by seconds a month. The server therefore compares each
+printer's clock with its own once a day, and once five minutes after start-up,
+and sets the printer to the system time when they differ by more than
+`MaxDriftSeconds`:
+
+```json
+"ErpNet.FP": { "ClockSync": { "Enabled": true, "At": "06:30", "MaxDriftSeconds": 60, "MaxCorrectionMinutes": 75 } }
+```
+
+These are the defaults; leave the block out to keep them. Pick `At` before
+opening time. Safeguards:
+
+- Nothing is changed unless the system clock is NTP-synchronised
+  (`timedatectl` says so). A Raspberry Pi has no real-time clock, and a fiscal
+  clock set wrongly forward cannot be set back past the documents printed
+  meanwhile.
+- A difference above `MaxCorrectionMinutes` is only logged as an error: one of
+  the two clocks is wrong and a person has to decide which.
+- The device refuses a time earlier than its last document. That is logged as a
+  warning and the next check tries again; before opening, the last document is
+  the previous evening's, so a one-hour step back goes through.
+- Commands go through the job queue, so a check never lands inside a receipt.
+
+Every check logs one `ClockSync:` line per printer. To set a clock by hand:
+`POST /printers/{id}/datetime` with `{}` (system time) or
+`{"DeviceDateTime": "..."}`.
+
 ### On Raspberry Pi
 
 ```bash

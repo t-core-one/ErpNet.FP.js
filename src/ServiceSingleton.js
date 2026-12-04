@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import logger from './logger.js';
 import { ServiceController } from './Service/ServiceController.js';
-import { ServiceOptions, normalizeWebAccess } from './Configuration/ServiceOptions.js';
+import { ServiceOptions, normalizeWebAccess, normalizeClockSync } from './Configuration/ServiceOptions.js';
 import { Provider } from './Provider/Provider.js';
 import { ComTransport } from './Transports/ComTransport.js';
 import { TcpTransport } from './Transports/TcpTransport.js';
@@ -50,6 +50,7 @@ export class ServiceSingleton extends ServiceController {
     // defaults wholesale rather than merging with them. Rebuild it so partial
     // and camelCase blocks both land on a complete, canonically-cased object.
     opts.WebAccess = normalizeWebAccess(configData.WebAccess ?? configData.webAccess);
+    opts.ClockSync = normalizeClockSync(configData.ClockSync ?? configData.clockSync);
     super(opts);
   }
 
