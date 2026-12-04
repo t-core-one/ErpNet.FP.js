@@ -21,6 +21,8 @@ const DRIVER_NAME = 'bg.dt.x.isl';
 const CMD_OPEN_STORNO = 0x2B;
 // Command 94, "Fiscal memory report by date". NOT the P/C dialect's 0x5E.
 const CMD_FM_REPORT_BY_DATE = 0x5E;
+// Command 255, "Programming": {Name}\t{Index}\t{Value}\t, blank Value = read.
+const CMD_PROGRAMMING = 0xFF;
 
 /**
  * Status bits for the X series, indexed as byteIndex * 8 + bitIndex.
@@ -438,6 +440,25 @@ export class BgDatecsXIslFiscalPrinter extends BgIslFiscalPrinter {
       status.addError('E003', e.message);
     }
     return status;
+  }
+
+  /** X command 109 takes no parameters (unlike C/P's mandatory Count). */
+  _duplicateData() { return null; }
+
+  /**
+   * The X family can have duplicates switched off in its settings
+   * (DublReceipts = 0), and then refuses every duplicate with only an error
+   * code. Read the setting so the till can say which it was.
+   */
+  async _duplicateRefusalHint() {
+    try {
+      const resp = await this._sendCommand(CMD_PROGRAMMING, 'DublReceipts\t\t\t');
+      const value = iconv.decode(resp || Buffer.alloc(0), 'cp1251').split('\t')[1];
+      if (value !== undefined && value.trim() === '0') {
+        return 'Duplicate printing is switched off in the printer\'s settings (DublReceipts = 0)';
+      }
+    } catch (_) { /* fall back to the general reason */ }
+    return super._duplicateRefusalHint();
   }
 
   async printZReport(credentials) {

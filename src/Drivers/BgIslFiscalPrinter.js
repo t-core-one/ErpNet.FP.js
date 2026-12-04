@@ -943,14 +943,31 @@ export class BgIslFiscalPrinter extends BgFiscalPrinter {
     return { closed: true };
   }
 
+  /**
+   * Duplicate of the last fiscal receipt with sales (ДУБЛИКАТ).
+   *
+   * C and P take a mandatory Count that "accepts only 1"; without it the
+   * command is a syntax error and nothing prints. Upstream sends "1" — this
+   * port had dropped it. The device prints one duplicate per receipt and
+   * refuses any further attempt.
+   */
+  _duplicateData() { return '1'; }
+
   async printDuplicate(credentials) {
     const status = new DeviceStatusWithReceiptInfo();
     try {
-      await this._sendCommand(CMD.PrintLastReceiptDuplicate, null);
+      await this._sendCommand(CMD.PrintLastReceiptDuplicate, this._duplicateData());
     } catch (e) {
-      status.addError('E500', e.message);
+      const hint = await this._duplicateRefusalHint();
+      logger.warn(`Duplicate refused: ${e.message}${hint ? ` (${hint})` : ''}`);
+      status.addError('E500', hint ? `${e.message}. ${hint}` : e.message);
     }
     return status;
+  }
+
+  /** Why a duplicate may have been refused, for the person at the till. */
+  async _duplicateRefusalHint() {
+    return 'A duplicate can be printed only once, and only of the last receipt with sales';
   }
 
   async reset(credentials) {
