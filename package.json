@@ -1,6 +1,6 @@
 {
   "name": "erpnet-fp",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "ErpNet Fiscal Printer service — Node.js port",
   "type": "module",
   "main": "src/index.js",

@@ -18,6 +18,7 @@ import { BgTremolZfpV2FiscalPrinterDriver } from './Drivers/BgTremol/BgTremolZfp
 import { BgTremolFp28ZfpFiscalPrinterDriver } from './Drivers/BgTremol/BgTremolFp28ZfpFiscalPrinter.js';
 import { BgSisJsonFiscalPrinterDriver } from './Drivers/BgSis/BgSisJsonFiscalPrinterDriver.js';
 import { HttpTransport } from './Transports/HttpTransport.js';
+import { normalizeEscPosPrinters } from './EscPos/EscPosPrinter.js';
 
 const APP_SETTINGS_FILE = path.join(process.cwd(), 'appsettings.json');
 
@@ -51,6 +52,8 @@ export class ServiceSingleton extends ServiceController {
     // and camelCase blocks both land on a complete, canonically-cased object.
     opts.WebAccess = normalizeWebAccess(configData.WebAccess ?? configData.webAccess);
     opts.ClockSync = normalizeClockSync(configData.ClockSync ?? configData.clockSync);
+    opts.EscPosPrinters = normalizeEscPosPrinters(configData.EscPosPrinters ?? configData.escPosPrinters);
+    delete opts.escPosPrinters;
     super(opts);
   }
 

@@ -123,6 +123,10 @@ export class ServiceOptions {
     // ~/.erpnet-fp/usn-state.json) so a redeploy cannot wipe it.
     this.UsnStatePath = '';
     this.ClockSync = new ClockSyncOptions();
+    // Plain ESC/POS receipt printers served by /escpos (kitchen tickets,
+    // pre-bills): { "<id>": { "Port": "/dev/serial/by-path/...", "BaudRate": 115200 } }.
+    // Their ports are kept out of fiscal-printer detection automatically.
+    this.EscPosPrinters = {};
   }
 
   remapPaymentTypes(deviceInfo, paymentTypeMappings) {

@@ -9,6 +9,8 @@ import { KeepAliveService } from './Service/KeepAliveService.js';
 import { ClockSyncService } from './Service/ClockSyncService.js';
 import printersRouter from './Routes/printers.js';
 import serviceRouter from './Routes/service.js';
+import escposRouter from './Routes/escpos.js';
+import { EscPosService } from './EscPos/EscPosPrinter.js';
 import { corsMiddleware } from './Middleware/cors.js';
 
 const { version: SERVER_VERSION } = JSON.parse(
@@ -81,6 +83,9 @@ async function main() {
   });
 
   app.locals.service = service;
+  app.locals.escpos = new EscPosService(service.configOptions.EscPosPrinters);
+  const escposIds = app.locals.escpos.list().map((p) => p.id);
+  if (escposIds.length) logger.info(`ESC/POS printers: ${escposIds.join(', ')}`);
 
   // Device info — returns FQDN and service URL so Odoo admin can copy-paste
   app.get('/info', (req, res) => {
@@ -100,6 +105,7 @@ async function main() {
   });
   app.use('/printers', printersRouter);
   app.use('/service', serviceRouter);
+  app.use('/escpos', escposRouter);
 
   // Debug log browser
   app.get('/debug', (req, res) => {

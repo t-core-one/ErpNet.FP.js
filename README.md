@@ -379,6 +379,62 @@ under the other type is refused — one cash move is one voucher. Accepted type
 spellings: `ПКО`/`PKO`/`in` and `РКО`/`RKO`/`out`. An uninitialized series
 refuses (400) rather than invent a starting number.
 
+## New: ESC/POS receipt printers (pass-through)
+
+Plain ESC/POS printers attached to the box — e.g. a Datecs EP-2000 for kitchen
+tickets and pre-bills — can be used by any computer on the network. The server
+does not build ESC/POS itself: the client sends the finished bytes and the
+server writes them to the printer unchanged. Nothing here is fiscal.
+
+```json
+"ErpNet.FP": {
+  "EscPosPrinters": {
+    "kitchen": { "Port": "/dev/serial/by-path/platform-…-usb-0:1.3:1.0", "BaudRate": 115200 }
+  }
+}
+```
+
+Name the port by its `/dev/serial/by-path/…` link: `/dev/ttyACM0` and
+`/dev/ttyUSB0` change with plug order. `BaudRate` (default 115200) matters only
+on an RS-232 cable; the EP-2000's own USB port is a virtual serial port
+(CDC ACM) and ignores it. Configured ports are **never probed by fiscal-printer
+detection** — its ISL frames would print as garbage — including a detection
+started by hand while `AutoDetect` is off.
+
+```text
+GET  /escpos                 → [{ id, port, baudRate, present }]
+GET  /escpos/{id}/status     → { ok, status }
+POST /escpos/{id}/print      → { ok, bytes, status }
+```
+
+`print` takes the job as an `application/octet-stream` body, or as JSON
+`{ "data": "<base64>" }`, up to 256 KB. The server appends `ESC v` (transmit
+status) to every job. The printer handles commands in order, so its one-byte
+answer arrives only after it has taken the whole job, which makes the answer
+the delivery receipt:
+
+```json
+{ "ok": true, "bytes": 351,
+  "status": { "byte": 64, "ready": true, "message": "paper near end",
+              "flags": { "paperOutOrCoverOpen": false, "headOverheated": false,
+                         "cutterBlocked": false, "paperNearEnd": true, "noPaperInPresenter": false } } }
+```
+
+`ready` is false for no paper / cover open, an overheated head or a blocked
+cutter; "paper near end" is only a warning. Jobs to one printer run one at a
+time. When the printer does not answer within 20 s the request fails with
+**503** and `delivered` tells the two cases apart:
+
+- `delivered: false`: the printer held the line with XOFF (out of paper, cover
+  open) and never took the data. The job is dropped, so it cannot print
+  unnoticed later.
+- `delivered: true`: the data left, but no answer came. The printer may print
+  the job once it recovers.
+
+An unknown id answers 404; an unplugged printer answers 503 with a reason.
+`/ep2000-test.html` offers "Printer on this print server" when any are
+configured, and runs the same tests through these endpoints.
+
 ## Running
 
 ```bash

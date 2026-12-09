@@ -37,8 +37,8 @@
 <body>
 <main>
   <h1>EP-2000 browser print test</h1>
-  <p class="sub">Prints straight from Chrome to a Datecs EP-2000 (ESC/POS) over Web Serial or WebUSB: no print server, no driver.
-    Nothing here touches the fiscal printer or Odoo.</p>
+  <p class="sub">Prints from Chrome to a Datecs EP-2000 (ESC/POS): over Web Serial or WebUSB when the printer is plugged into
+    this computer, no driver needed, or through the print server it is attached to. Nothing here touches the fiscal printer or Odoo.</p>
 
   <div class="warnbox" id="insecure">This page is not running in a secure context, so Chrome hides Web Serial and WebUSB.
     Open it over <b>https://</b> (e.g. from the print server) or from <b>http://localhost</b>.</div>
@@ -50,6 +50,15 @@
 
   <section>
     <h2>2. Connect the printer</h2>
+    <div id="serverBox" style="display:none">
+      <p class="hint">This print server has a receipt printer attached. Use it to test that printer from any computer;
+        the page then sends each test to the server, which passes it on unchanged.</p>
+      <div class="row">
+        <label>Printer on this print server <select id="serverPrinter"></select></label>
+        <button id="btnServer">Connect</button>
+      </div>
+      <p class="hint">Or a printer plugged into this computer:</p>
+    </div>
     <p class="hint">Use <b>Web Serial</b> for either cable. The printer's own USB port is a virtual serial port and is
       listed as <i>ESC/POS Printer EP-2000</i>; the RS-232 port needs a USB-serial adapter. Baud and flow control
       matter only for the RS-232 cable.</p>
@@ -340,6 +349,7 @@ if (typeof module !== 'undefined') module.exports = EP;
     $('btnDisconnect').disabled = !on;
     $('btnSerial').disabled = on || !('serial' in navigator);
     $('btnUsb').disabled = on || !('usb' in navigator);
+    $('btnServer').disabled = on;
   }
 
   function showEnv() {
@@ -467,11 +477,60 @@ if (typeof module !== 'undefined') module.exports = EP;
     }
   }
 
+  // ---------- printer on the print server (/escpos) ----------
+  async function findServerPrinters() {
+    if (!/^https?:$/.test(location.protocol)) return;
+    try {
+      var r = await fetch('/escpos', { cache: 'no-store' });
+      if (!r.ok) return;
+      var list = await r.json();
+      if (!Array.isArray(list) || !list.length) return;
+      var sel = $('serverPrinter');
+      sel.innerHTML = '';
+      list.forEach(function (p) {
+        var o = document.createElement('option');
+        o.value = p.id;
+        o.textContent = p.id + (p.present ? '' : ' (not plugged in)');
+        o.title = p.port;
+        sel.appendChild(o);
+      });
+      $('serverBox').style.display = '';
+      log('This print server has ' + list.length + ' receipt printer' + (list.length > 1 ? 's' : '') + ': ' +
+          list.map(function (p) { return p.id; }).join(', ') + '.');
+    } catch (_) { /* an older server without /escpos: nothing to offer */ }
+  }
+
+  async function serverCall(path, init) {
+    var r = await fetch('/escpos/' + encodeURIComponent(conn.id) + path, init);
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok || !j.ok) throw new Error((j.error || 'HTTP ' + r.status) + (j.delivered ? ' (the data reached the printer)' : ''));
+    return j;
+  }
+
+  function logStatus(b) {
+    log('Status byte 0x' + ('0' + b.toString(16)).slice(-2) + ': ' + EP.decodeStatus(b), statusClass(b));
+  }
+
+  function connectServer() {
+    var id = $('serverPrinter').value;
+    if (!id) return;
+    conn = { kind: 'server', id: id, label: 'print server ' + location.host + ', printer ' + id };
+    log('Connected: ' + conn.label + '. Each test goes to the server, which confirms it with the printer\'s status.', 'ok');
+    setState(conn.label, 'ok');
+  }
+
   // ---------- common ----------
   async function send(bytes, what) {
     if (!conn) return false;
     var t0 = performance.now();
     try {
+      if (conn.kind === 'server') {
+        var j = await serverCall('/print', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes });
+        log((what || 'Sent') + ': ' + bytes.length + ' bytes via the print server in ' + Math.round(performance.now() - t0) +
+            ' ms  [' + hex(bytes, 24) + ']', 'ok');
+        logStatus(j.status.byte);
+        return true;
+      }
       if (conn.kind === 'serial') {
         for (var i = 0; i < bytes.length; i += 256) {
           var waited = 0;
@@ -497,6 +556,14 @@ if (typeof module !== 'undefined') module.exports = EP;
 
   async function readStatus() {
     if (!conn) return;
+    if (conn.kind === 'server') {
+      try {
+        logStatus((await serverCall('/status', { cache: 'no-store' })).status.byte);
+      } catch (e) {
+        log('Status request failed: ' + e.message, 'err');
+      }
+      return;
+    }
     if (conn.kind === 'serial') {
       conn.rx.length = 0;
       if (!await send(EP.CMD.status, 'Status request')) return;
@@ -507,7 +574,7 @@ if (typeof module !== 'undefined') module.exports = EP;
         return;
       }
       var b = conn.rx.shift();
-      log('Status byte 0x' + ('0' + b.toString(16)).slice(-2) + ': ' + EP.decodeStatus(b), statusClass(b));
+      logStatus(b);
     } else {
       if (!conn.inn) { log('This USB interface has no IN endpoint, so the printer cannot answer.', 'warn'); return; }
       if (!await send(EP.CMD.status, 'Status request')) return;
@@ -517,7 +584,7 @@ if (typeof module !== 'undefined') module.exports = EP;
       ]);
       if (!res || !res.data || !res.data.byteLength) { log('No answer over USB within 1.5 s.', 'warn'); return; }
       var sb = res.data.getUint8(0);
-      log('Status byte 0x' + ('0' + sb.toString(16)).slice(-2) + ': ' + EP.decodeStatus(sb), statusClass(sb));
+      logStatus(sb);
     }
   }
 
@@ -526,7 +593,9 @@ if (typeof module !== 'undefined') module.exports = EP;
     conn = null;
     if (!c) return;
     try {
-      if (c.kind === 'serial') {
+      if (c.kind === 'server') {
+        // Nothing is held open between requests.
+      } else if (c.kind === 'serial') {
         if (c.reader) await c.reader.cancel().catch(function () {});
         c.writer.releaseLock();
         await c.port.close();
@@ -577,6 +646,7 @@ if (typeof module !== 'undefined') module.exports = EP;
 
   $('btnSerial').onclick = connectSerial;
   $('btnUsb').onclick = connectUsb;
+  $('btnServer').onclick = connectServer;
   $('btnDisconnect').onclick = function () { disconnect().then(remembered); };
   $('tStatus').onclick = readStatus;
   $('tAscii').onclick = function () { send(EP.asciiTest(opts()), 'ASCII test'); };
@@ -604,6 +674,7 @@ if (typeof module !== 'undefined') module.exports = EP;
   setState('not connected');
   remembered();
   log('Ready. Connect the printer, then run test A.');
+  findServerPrinters();
 })();
 </script>
 </body>

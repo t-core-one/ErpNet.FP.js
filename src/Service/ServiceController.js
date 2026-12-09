@@ -10,6 +10,7 @@ import { TaskStatus } from './TaskStatus.js';
 import { DEFAULT_TIMEOUT } from './PrintJob.js';
 import { ServiceOptions, normalizeWebAccess } from '../Configuration/ServiceOptions.js';
 import { UsnRegister } from './UsnRegister.js';
+import { escPosPortsToExclude } from '../EscPos/EscPosPrinter.js';
 
 // How long a finished task's result is retained so a client that lost the poll
 // response can re-issue the SAME taskId and rejoin it instead of re-printing.
@@ -155,7 +156,13 @@ export class ServiceController {
   }
 
   async detect() {
-    const excludePorts = this._configOptions.ExcludePortList || [];
+    // ESC/POS printers are never probed: detection's ISL frames would come out
+    // of them as garbage. This also covers a detection started by hand from the
+    // web UI while AutoDetect is off.
+    const excludePorts = [
+      ...(this._configOptions.ExcludePortList || []),
+      ...escPosPortsToExclude(this._configOptions.EscPosPrinters),
+    ];
     try {
       const detected = await this._provider.detectAvailablePrinters(excludePorts);
       for (const [uri, printer] of Object.entries(detected)) {
