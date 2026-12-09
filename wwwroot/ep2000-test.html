@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EP-2000 browser print test</title>
+<style>
+  :root { --fg:#1d2433; --muted:#5b6475; --line:#d9dde5; --bg:#f6f7f9; --ok:#1e7d3a; --err:#b42318; --warn:#9a6700; --accent:#2f5fa7; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width: 980px; margin: 0 auto; padding: 20px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  p.sub { margin: 0 0 16px; color: var(--muted); }
+  section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:14px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:8px; }
+  label { color: var(--muted); font-size: 14px; }
+  select, input[type=text] { font: inherit; padding: 5px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  input[type=text] { min-width: 120px; }
+  button { font: inherit; padding: 7px 14px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:#fff; color:var(--accent); }
+  button:disabled { opacity:.45; cursor:default; }
+  #state { font-weight:600; }
+  #state.ok { color: var(--ok); } #state.err { color: var(--err); }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .card h3 { font-size:15px; margin:0 0 6px; }
+  .card p { margin:0 0 10px; color:var(--muted); font-size:14px; }
+  .env span { display:inline-block; margin-right:14px; font-size:14px; }
+  .yes { color: var(--ok); } .no { color: var(--err); }
+  #log { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#11151c; color:#d8dee9; border-radius:6px; padding:10px; height:260px; overflow:auto; white-space:pre-wrap; }
+  #log .err { color:#ff8b8b; } #log .ok { color:#8fdc9f; } #log .warn { color:#f5cf6b; }
+  .warnbox { display:none; border:1px solid #f0c36d; background:#fff8e6; color:#6b4b00; padding:10px 12px; border-radius:8px; margin-bottom:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>EP-2000 browser print test</h1>
+  <p class="sub">Prints straight from Chrome to a Datecs EP-2000 (ESC/POS) over Web Serial or WebUSB: no print server, no driver.
+    Nothing here touches the fiscal printer or Odoo.</p>
+
+  <div class="warnbox" id="insecure">This page is not running in a secure context, so Chrome hides Web Serial and WebUSB.
+    Open it over <b>https://</b> (e.g. from the print server) or from <b>http://localhost</b>.</div>
+
+  <section>
+    <h2>1. This browser</h2>
+    <div class="env" id="env"></div>
+  </section>
+
+  <section>
+    <h2>2. Connect the printer</h2>
+    <div class="row">
+      <label>Baud <select id="baud">
+        <option>115200</option><option>57600</option><option>38400</option><option>19200</option><option>9600</option>
+      </select></label>
+      <label>Flow control <select id="flow">
+        <option value="none">Xon/Xoff (printer default; handled by this page)</option>
+        <option value="hardware">Hardware RTS/CTS</option>
+      </select></label>
+      <button id="btnSerial">Connect over Web Serial</button>
+    </div>
+    <div class="row">
+      <span style="color:var(--muted);font-size:14px">The printer's own USB port:</span>
+      <button id="btnUsb">Connect over WebUSB</button>
+      <button id="btnDisconnect" class="secondary" disabled>Disconnect</button>
+    </div>
+    <div class="row" id="remembered"></div>
+    <div class="row"><span>State:</span> <span id="state">not connected</span></div>
+  </section>
+
+  <section>
+    <h2>3. Print settings</h2>
+    <div class="row">
+      <label>Character table <select id="table">
+        <option value="17">ESC u 17: Cyrillic (1251)</option>
+        <option value="9">ESC u 9: Russian (866)</option>
+        <option value="8">ESC u 8: Bulgarian (856, assumed MIK)</option>
+      </select></label>
+      <label>Paper <select id="width">
+        <option value="48">80 mm: 48 columns</option>
+        <option value="32">58 mm: 32 columns</option>
+      </select></label>
+      <label><input type="checkbox" id="cut" checked> cut after each test</label>
+      <label><input type="checkbox" id="beep"> beep on kitchen ticket</label>
+    </div>
+  </section>
+
+  <section>
+    <h2>4. Tests</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>A. Link check</h3>
+        <p>Asks the printer for its status byte (ESC v). An answer proves both directions work and the baud rate is right.</p>
+        <button class="needs" id="tStatus">Read status</button>
+      </div>
+      <div class="card">
+        <h3>B. ASCII + column ruler</h3>
+        <p>Plain text. Garbage here means a wrong baud rate. The ruler shows how many columns fit.</p>
+        <button class="needs" id="tAscii">Print</button>
+      </div>
+      <div class="card">
+        <h3>C. Cyrillic tables</h3>
+        <p>The same Bulgarian text in tables 17, 9 and 8. Keep the one that prints correctly.</p>
+        <button class="needs" id="tCyr">Print</button>
+      </div>
+      <div class="card">
+        <h3>D. Междинна сметка (прил. 39)</h3>
+        <p>The Н-18 annex 39 layout, with "НЕ СЕ ДЪЛЖИ ПЛАЩАНЕ" in bold at double size. Marked as a test.</p>
+        <div class="row"><input type="text" id="pbCompany" value="ФИРМА ЕООД" title="Company name"></div>
+        <div class="row"><input type="text" id="pbEik" value="000000000" title="ЕИК">
+          <input type="text" id="pbAmount" value="23,40" title="Amount in euro" style="min-width:80px"></div>
+        <button class="needs" id="tPreBill">Print</button>
+      </div>
+      <div class="card">
+        <h3>E. Kitchen ticket</h3>
+        <p>Section header, table in large type, dishes at double height, a cancelled dish in white on black.</p>
+        <div class="row"><select id="kSection"><option>Студена кухня</option><option>Топла кухня</option></select></div>
+        <button class="needs" id="tKitchen">Print</button>
+      </div>
+      <div class="card">
+        <h3>F. Utilities</h3>
+        <p>Feed, cut and beep (the beep needs firmware 1.51 or later).</p>
+        <button class="needs secondary" id="uFeed">Feed</button>
+        <button class="needs secondary" id="uCut">Cut</button>
+        <button class="needs secondary" id="uBeep">Beep</button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <div id="log"></div>
+    <div class="row" style="margin-top:8px"><button class="secondary" id="copyLog">Copy log</button></div>
+  </section>
+</main>
+
+<script id="ep-lib">
+/* Pure part: encodings, ESC/POS document builder, sample documents. No DOM. */
+var EP = (function () {
+  'use strict';
+  var ESC = 0x1b, GS = 0x1d, LF = 0x0a;
+
+  // Cyrillic А (U+0410) .. я (U+044F) in three single-byte tables.
+  var MAPS = { cp1251: {}, cp866: {}, mik: {} };
+  for (var i = 0; i < 64; i++) {
+    var cp = 0x410 + i;
+    MAPS.cp1251[cp] = 0xC0 + i;
+    MAPS.cp866[cp] = i < 48 ? 0x80 + i : 0xE0 + (i - 48);
+    MAPS.mik[cp] = 0x80 + i;
+  }
+  var EXTRA = {
+    cp1251: { 0x401: 0xA8, 0x451: 0xB8, 0x20AC: 0x88, 0x2116: 0xB9, 0xAB: 0xAB, 0xBB: 0xBB, 0x2013: 0x96,
+              0x2014: 0x97, 0x201E: 0x84, 0x201C: 0x93, 0x201D: 0x94, 0x2018: 0x91, 0x2019: 0x92,
+              0x2026: 0x85, 0xB7: 0xB7, 0xB0: 0xB0 },
+    cp866: { 0x401: 0xF0, 0x451: 0xF1, 0x2116: 0xFC, 0xB0: 0xF8, 0xB7: 0xFA },
+    mik: {}
+  };
+  Object.keys(EXTRA).forEach(function (k) {
+    Object.keys(EXTRA[k]).forEach(function (c) { MAPS[k][c] = EXTRA[k][c]; });
+  });
+  var FALLBACK = { 0x2013: '-', 0x2014: '-', 0x201E: '"', 0x201C: '"', 0x201D: '"', 0xAB: '"', 0xBB: '"',
+                   0x2018: "'", 0x2019: "'", 0x2026: '...', 0x20AC: 'EUR', 0xA0: ' ', 0xB7: '.', 0xB0: 'o' };
+
+  var TABLES = {
+    17: { n: 17, enc: 'cp1251', name: 'Cyrillic (1251)' },
+    9:  { n: 9,  enc: 'cp866',  name: 'Russian (866)' },
+    8:  { n: 8,  enc: 'mik',    name: 'Bulgarian (856, assumed MIK)' }
+  };
+
+  function encode(text, enc) {
+    var map = MAPS[enc], out = [];
+    for (var ch of String(text)) {
+      var c = ch.codePointAt(0);
+      if (c === 0x0A || (c >= 0x20 && c < 0x7F)) out.push(c);
+      else if (map[c] !== undefined) out.push(map[c]);
+      else if (FALLBACK[c] !== undefined) out.push.apply(out, encode(FALLBACK[c], enc));
+      else out.push(0x3F); // '?'
+    }
+    return out;
+  }
+
+  function wrap(text, width) {
+    var words = String(text).split(/\s+/).filter(Boolean), lines = [], cur = '';
+    words.forEach(function (w) {
+      while (w.length > width) { if (cur) { lines.push(cur); cur = ''; } lines.push(w.slice(0, width)); w = w.slice(width); }
+      if (!cur) cur = w;
+      else if (cur.length + 1 + w.length <= width) cur += ' ' + w;
+      else { lines.push(cur); cur = w; }
+    });
+    if (cur) lines.push(cur);
+    return lines.length ? lines : [''];
+  }
+
+  // ESC ! bits on the EP-2000: 0 font B, 3 bold, 4 double height, 5 double width, 7 underline.
+  var S = { NORMAL: 0x00, BOLD: 0x08, DH: 0x10, DW: 0x20, BIG: 0x38, TALL_BOLD: 0x18 };
+
+  function Doc(table) { this.b = []; this.t = table || TABLES[17]; }
+  Doc.prototype.raw = function (a) { for (var i = 0; i < a.length; i++) this.b.push(a[i]); return this; };
+  Doc.prototype.init = function () { return this.raw([ESC, 0x40]).raw([ESC, 0x75, this.t.n]); };
+  Doc.prototype.table = function (t) { this.t = t; return this.raw([ESC, 0x75, t.n]); };
+  Doc.prototype.style = function (n) { return this.raw([ESC, 0x21, n]); };
+  Doc.prototype.align = function (n) { return this.raw([ESC, 0x61, n]); };
+  Doc.prototype.inverse = function (on) { return this.raw([GS, 0x42, on ? 1 : 0]); };
+  Doc.prototype.text = function (s) { return this.raw(encode(s, this.t.enc)); };
+  Doc.prototype.line = function (s) { return this.text(s || '').raw([LF]); };
+  Doc.prototype.lines = function (s, width) { var self = this; wrap(s, width).forEach(function (l) { self.line(l); }); return this; };
+  Doc.prototype.feed = function (n) { return this.raw([ESC, 0x64, n]); };
+  Doc.prototype.cut = function () { return this.raw([GS, 0x56, 66, 0]); };
+  Doc.prototype.beep = function () { return this.raw([ESC, 0x1E]); };
+  Doc.prototype.bytes = function () { return new Uint8Array(this.b); };
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function date(d) { return pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + '.' + d.getFullYear(); }
+  function time(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+  function finish(doc, o) { doc.feed(3); if (o.cut) doc.cut(); return doc.bytes(); }
+
+  var UPPER = 'АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЬЮЯ';
+  var LOWER = 'абвгдежзийклмнопрстуфхцчшщъьюя';
+  var PANGRAM = 'Жълтата дюля беше щастлива, че пухът, който цъфна, замръзна като гьон.';
+
+  function ruler(width) { var s = ''; for (var i = 1; i <= width; i++) s += String(i % 10); return s; }
+
+  function asciiTest(o) {
+    var d = new Doc(TABLES[17]).init();
+    d.align(1).style(S.BIG).line('EP-2000 TEST').style(S.NORMAL).align(0);
+    d.line('ABCDEFGHIJKLMNOPQRSTUVWXYZ').line('abcdefghijklmnopqrstuvwxyz 0123456789');
+    d.line('!"#$%&\'()*+,-./:;<=>?@[\\]^_{|}~');
+    d.line(ruler(o.width)).line('Columns set: ' + o.width + ' (font A)');
+    if (o.info) d.lines(o.info, o.width);
+    d.line(date(o.now) + ' ' + time(o.now));
+    return finish(d, o);
+  }
+
+  function cyrillicTest(o) {
+    var d = new Doc(TABLES[17]).init();
+    [TABLES[17], TABLES[9], TABLES[8]].forEach(function (t) {
+      d.table(t).style(S.BOLD).line('ESC u ' + t.n + ' - ' + t.name + ':').style(S.NORMAL);
+      d.line(UPPER).line(LOWER).lines(PANGRAM, o.width);
+      if (t.n === 17) d.line('Euro sign (0x88): €');
+      d.feed(1);
+    });
+    d.table(o.table).style(S.BIG).line('ДВОЙНО').style(S.NORMAL)
+      .line('(above: table ' + o.table.n + ', bold, double size)');
+    return finish(d, o);
+  }
+
+  // Наредба Н-18, приложение № 39 (in euro since 01.01.2026), in this order:
+  // name and EIK, title, amount sentence, time and date, "По този документ", "НЕ СЕ ДЪЛЖИ ПЛАЩАНЕ".
+  function preBill(o) {
+    var w = o.width, d = new Doc(o.table).init();
+    d.align(1).style(S.BOLD).lines(o.company, w).style(S.NORMAL).line('ЕИК ' + o.eik).feed(1);
+    d.style(S.BOLD).lines('ИНФОРМАЦИЯ ЗА ТЕКУЩА СУМА ПО СМЕТКА', w).style(S.NORMAL).feed(1);
+    d.align(0).lines('Към момента текущата сума по Вашата сметка е ' + o.amount + ' евро.', w).feed(1);
+    d.line(time(o.now) + ' ' + date(o.now)).feed(1);
+    d.line('По този документ');
+    d.align(1).style(S.BIG).lines('НЕ СЕ ДЪЛЖИ ПЛАЩАНЕ', Math.floor(w / 2)).style(S.NORMAL);
+    d.feed(1).align(1).line('- тестов печат -');
+    return finish(d, o);
+  }
+
+  function kitchenTicket(o) {
+    var w = o.width, d = new Doc(o.table).init();
+    d.align(1).style(S.BIG).lines(o.section.toUpperCase(), Math.floor(w / 2)).style(S.NORMAL);
+    d.line(date(o.now) + ' ' + time(o.now)).align(0);
+    d.style(S.BIG).line('МАСА 12').style(S.NORMAL);
+    d.line('Гости: 4   Сервитьор: Иван').line(new Array(w + 1).join('='));
+    [{ q: 2, n: 'Шопска салата', note: 'без лук' }, { q: 1, n: 'Таратор' }, { q: 1, n: 'Снежанка' }]
+      .forEach(function (it) {
+        d.style(S.TALL_BOLD).lines(it.q + ' x ' + it.n, w).style(S.NORMAL);
+        if (it.note) d.line('    - ' + it.note);
+      });
+    d.line(new Array(w + 1).join('-'));
+    d.inverse(true).style(S.TALL_BOLD).line(' ОТКАЗ: 1 x Пълнени чушки ').style(S.NORMAL).inverse(false);
+    d.line('Поръчка 00012-003-0042  - тестов печат -');
+    var bytes = finish(d, o);
+    if (o.beep) { var b = new Doc(o.table).beep().bytes(), all = new Uint8Array(bytes.length + b.length); all.set(bytes); all.set(b, bytes.length); return all; }
+    return bytes;
+  }
+
+  function decodeStatus(byte) {
+    var p = [];
+    if (byte & 0x04) p.push('NO PAPER or COVER OPEN');
+    if (byte & 0x08) p.push('print head overheated');
+    if (byte & 0x20) p.push('AUTO-CUTTER BLOCKED');
+    if (byte & 0x40) p.push('paper near end');
+    if (byte & 0x02) p.push('no paper in presenter');
+    return p.length ? p.join(', ') : 'ready (paper in, cover closed, cutter ok)';
+  }
+
+  var CMD = {
+    status: new Uint8Array([ESC, 0x76]),
+    feed: new Uint8Array([ESC, 0x64, 4]),
+    cut: new Uint8Array([GS, 0x56, 66, 0]),
+    beep: new Uint8Array([ESC, 0x1E])
+  };
+
+  return { TABLES: TABLES, encode: encode, wrap: wrap, Doc: Doc, asciiTest: asciiTest, cyrillicTest: cyrillicTest,
+           preBill: preBill, kitchenTicket: kitchenTicket, decodeStatus: decodeStatus, CMD: CMD };
+})();
+if (typeof module !== 'undefined') module.exports = EP;
+</script>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var conn = null; // { kind:'serial'|'usb', ... }
+
+  function log(msg, cls) {
+    var line = document.createElement('div');
+    if (cls) line.className = cls;
+    var t = new Date();
+    line.textContent = t.toTimeString().slice(0, 8) + '  ' + msg;
+    $('log').appendChild(line);
+    $('log').scrollTop = $('log').scrollHeight;
+  }
+  function hex(bytes, max) {
+    var out = [], n = Math.min(bytes.length, max || 48);
+    for (var i = 0; i < n; i++) out.push(('0' + bytes[i].toString(16)).slice(-2));
+    return out.join(' ') + (bytes.length > n ? ' …' : '');
+  }
+  function hex4(n) { return n === undefined ? '????' : ('000' + n.toString(16)).slice(-4); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function setState(text, cls) {
+    $('state').textContent = text;
+    $('state').className = cls || '';
+    var on = !!conn;
+    Array.prototype.forEach.call(document.querySelectorAll('button.needs'), function (b) { b.disabled = !on; });
+    $('btnDisconnect').disabled = !on;
+    $('btnSerial').disabled = on || !('serial' in navigator);
+    $('btnUsb').disabled = on || !('usb' in navigator);
+  }
+
+  function showEnv() {
+    var items = [
+      ['secure context', window.isSecureContext],
+      ['Web Serial', 'serial' in navigator],
+      ['WebUSB', 'usb' in navigator]
+    ];
+    $('env').innerHTML = '';
+    items.forEach(function (it) {
+      var s = document.createElement('span');
+      s.innerHTML = it[0] + ': <b class="' + (it[1] ? 'yes' : 'no') + '">' + (it[1] ? 'yes' : 'no') + '</b>';
+      $('env').appendChild(s);
+    });
+    var ua = document.createElement('div');
+    ua.style.cssText = 'color:var(--muted);font-size:12px;margin-top:6px';
+    ua.textContent = navigator.userAgent;
+    $('env').appendChild(ua);
+    if (!window.isSecureContext) $('insecure').style.display = 'block';
+  }
+
+  // ---------- Web Serial ----------
+  async function openSerial(port) {
+    var baud = parseInt($('baud').value, 10), flow = $('flow').value;
+    try {
+      await port.open({ baudRate: baud, dataBits: 8, parity: 'none', stopBits: 1, flowControl: flow, bufferSize: 4096 });
+    } catch (e) {
+      log('Could not open the port: ' + e.message + '. Is it open in another tab or app?', 'err');
+      return;
+    }
+    var info = port.getInfo();
+    conn = { kind: 'serial', port: port, writer: port.writable.getWriter(), reader: null, paused: false, rx: [],
+             label: 'Web Serial ' + hex4(info.usbVendorId) + ':' + hex4(info.usbProductId) + ' @ ' + baud + ' baud' };
+    readLoop(conn);
+    log('Connected: ' + conn.label + (flow === 'none' ? ', Xon/Xoff honoured' : ', RTS/CTS'), 'ok');
+    setState(conn.label, 'ok');
+  }
+
+  async function readLoop(c) {
+    while (conn === c && c.port.readable) {
+      c.reader = c.port.readable.getReader();
+      try {
+        for (;;) {
+          var r = await c.reader.read();
+          if (r.done) break;
+          for (var i = 0; i < r.value.length; i++) {
+            var b = r.value[i];
+            if (b === 0x13) { if (!c.paused) log('Printer sent XOFF (busy or paper problem): waiting', 'warn'); c.paused = true; }
+            else if (b === 0x11) { if (c.paused) log('Printer sent XON: continuing'); c.paused = false; }
+            else c.rx.push(b);
+          }
+        }
+      } catch (e) {
+        if (conn === c) log('Read error: ' + e.message, 'err');
+      } finally {
+        try { c.reader.releaseLock(); } catch (_) {}
+      }
+      if (conn !== c) break;
+      await sleep(100);
+    }
+  }
+
+  async function connectSerial() {
+    try {
+      var port = await navigator.serial.requestPort();
+      await openSerial(port);
+    } catch (e) {
+      log('No serial port chosen (' + e.message + '). If the list was empty, this system does not recognise the ' +
+          'USB-serial adapter: try the printer\'s own USB port with WebUSB.', 'warn');
+    }
+  }
+
+  // ---------- WebUSB ----------
+  function pickInterface(device) {
+    var best = null;
+    device.configuration.interfaces.forEach(function (iface) {
+      iface.alternates.forEach(function (alt) {
+        var out = alt.endpoints.find(function (e) { return e.direction === 'out' && e.type === 'bulk'; });
+        if (!out) return;
+        var inn = alt.endpoints.find(function (e) { return e.direction === 'in' && e.type === 'bulk'; });
+        var cand = { iface: iface, alt: alt, out: out, inn: inn };
+        if (!best || (alt.interfaceClass === 7 && best.alt.interfaceClass !== 7)) best = cand;
+      });
+    });
+    return best;
+  }
+
+  async function openUsb(device) {
+    try {
+      await device.open();
+      if (!device.configuration) await device.selectConfiguration(1);
+      var p = pickInterface(device);
+      if (!p) { log('This USB device has no bulk OUT endpoint: not a printer interface.', 'err'); await device.close(); return; }
+      try {
+        await device.claimInterface(p.iface.interfaceNumber);
+      } catch (e) {
+        log('Could not claim the interface: ' + e.message + '. The operating system\'s own printer driver holds it. ' +
+            'That is expected on Windows and desktop Linux. On ChromeOS it should work; if not, remove the printer ' +
+            'under Settings > Printers and replug it.', 'err');
+        await device.close();
+        return;
+      }
+      if (p.alt.alternateSetting !== 0) await device.selectAlternateInterface(p.iface.interfaceNumber, p.alt.alternateSetting);
+      conn = { kind: 'usb', device: device, out: p.out, inn: p.inn,
+               label: 'WebUSB ' + hex4(device.vendorId) + ':' + hex4(device.productId) + ' ' +
+                      [device.manufacturerName, device.productName].filter(Boolean).join(' ') };
+      log('Connected: ' + conn.label + ', interface ' + p.iface.interfaceNumber + ' class ' + p.alt.interfaceClass +
+          (p.alt.interfaceClass === 7 ? ' (printer)' : '') + ', OUT ep ' + p.out.endpointNumber +
+          (p.inn ? ', IN ep ' + p.inn.endpointNumber : ', no IN endpoint (status unavailable)'), 'ok');
+      setState(conn.label, 'ok');
+    } catch (e) {
+      log('USB open failed: ' + e.message, 'err');
+      try { await device.close(); } catch (_) {}
+    }
+  }
+
+  async function connectUsb() {
+    try {
+      var device = await navigator.usb.requestDevice({ filters: [] });
+      await openUsb(device);
+    } catch (e) {
+      log('No USB device chosen (' + e.message + ').', 'warn');
+    }
+  }
+
+  // ---------- common ----------
+  async function send(bytes, what) {
+    if (!conn) return false;
+    var t0 = performance.now();
+    try {
+      if (conn.kind === 'serial') {
+        for (var i = 0; i < bytes.length; i += 256) {
+          var waited = 0;
+          while (conn.paused) {
+            await sleep(25); waited += 25;
+            if (waited === 10000) log('Still held by XOFF after 10 s: check paper and cover', 'warn');
+          }
+          await conn.writer.write(bytes.subarray(i, i + 256));
+        }
+      } else {
+        for (var j = 0; j < bytes.length; j += 4096) {
+          var r = await conn.device.transferOut(conn.out.endpointNumber, bytes.subarray(j, j + 4096));
+          if (r.status !== 'ok') throw new Error('transfer status ' + r.status);
+        }
+      }
+      log((what || 'Sent') + ': ' + bytes.length + ' bytes in ' + Math.round(performance.now() - t0) + ' ms  [' + hex(bytes, 24) + ']', 'ok');
+      return true;
+    } catch (e) {
+      log((what || 'Send') + ' failed: ' + e.message, 'err');
+      return false;
+    }
+  }
+
+  async function readStatus() {
+    if (!conn) return;
+    if (conn.kind === 'serial') {
+      conn.rx.length = 0;
+      if (!await send(EP.CMD.status, 'Status request')) return;
+      for (var waited = 0; waited < 1500 && !conn.rx.length; waited += 25) await sleep(25);
+      if (!conn.rx.length) {
+        log('No answer. Sending works only if the tests below print; otherwise check the baud rate. ' +
+            'A cable without the printer\'s TX line also gives no answer.', 'warn');
+        return;
+      }
+      var b = conn.rx.shift();
+      log('Status byte 0x' + ('0' + b.toString(16)).slice(-2) + ': ' + EP.decodeStatus(b), b & 0x24 ? 'err' : 'ok');
+    } else {
+      if (!conn.inn) { log('This USB interface has no IN endpoint, so the printer cannot answer.', 'warn'); return; }
+      if (!await send(EP.CMD.status, 'Status request')) return;
+      var res = await Promise.race([
+        conn.device.transferIn(conn.inn.endpointNumber, 64),
+        sleep(1500).then(function () { return null; })
+      ]);
+      if (!res || !res.data || !res.data.byteLength) { log('No answer over USB within 1.5 s.', 'warn'); return; }
+      var sb = res.data.getUint8(0);
+      log('Status byte 0x' + ('0' + sb.toString(16)).slice(-2) + ': ' + EP.decodeStatus(sb), sb & 0x24 ? 'err' : 'ok');
+    }
+  }
+
+  async function disconnect() {
+    var c = conn;
+    conn = null;
+    if (!c) return;
+    try {
+      if (c.kind === 'serial') {
+        if (c.reader) await c.reader.cancel().catch(function () {});
+        c.writer.releaseLock();
+        await c.port.close();
+      } else {
+        await c.device.close();
+      }
+      log('Disconnected');
+    } catch (e) {
+      log('Disconnect: ' + e.message, 'warn');
+    }
+    setState('not connected');
+  }
+
+  function opts() {
+    return {
+      table: EP.TABLES[$('table').value],
+      width: parseInt($('width').value, 10),
+      cut: $('cut').checked,
+      beep: $('beep').checked,
+      now: new Date(),
+      info: conn ? conn.label : ''
+    };
+  }
+
+  async function remembered() {
+    var box = $('remembered');
+    box.innerHTML = '';
+    if ('serial' in navigator) {
+      (await navigator.serial.getPorts()).forEach(function (port) {
+        var i = port.getInfo(), b = document.createElement('button');
+        b.className = 'secondary';
+        b.textContent = 'Reconnect serial ' + hex4(i.usbVendorId) + ':' + hex4(i.usbProductId);
+        b.onclick = function () { if (!conn) openSerial(port); };
+        box.appendChild(b);
+      });
+    }
+    if ('usb' in navigator) {
+      (await navigator.usb.getDevices()).forEach(function (dev) {
+        var b = document.createElement('button');
+        b.className = 'secondary';
+        b.textContent = 'Reconnect USB ' + hex4(dev.vendorId) + ':' + hex4(dev.productId) + (dev.productName ? ' ' + dev.productName : '');
+        b.onclick = function () { if (!conn) openUsb(dev); };
+        box.appendChild(b);
+      });
+    }
+    if (box.children.length) box.insertAdjacentHTML('afterbegin', '<span style="color:var(--muted);font-size:14px">Allowed before:</span>');
+  }
+
+  $('btnSerial').onclick = connectSerial;
+  $('btnUsb').onclick = connectUsb;
+  $('btnDisconnect').onclick = function () { disconnect().then(remembered); };
+  $('tStatus').onclick = readStatus;
+  $('tAscii').onclick = function () { send(EP.asciiTest(opts()), 'ASCII test'); };
+  $('tCyr').onclick = function () { send(EP.cyrillicTest(opts()), 'Cyrillic test'); };
+  $('tPreBill').onclick = function () {
+    var o = opts();
+    o.company = $('pbCompany').value; o.eik = $('pbEik').value; o.amount = $('pbAmount').value;
+    send(EP.preBill(o), 'Pre-bill (annex 39)');
+  };
+  $('tKitchen').onclick = function () { var o = opts(); o.section = $('kSection').value; send(EP.kitchenTicket(o), 'Kitchen ticket'); };
+  $('uFeed').onclick = function () { send(EP.CMD.feed, 'Feed'); };
+  $('uCut').onclick = function () { send(EP.CMD.cut, 'Cut'); };
+  $('uBeep').onclick = function () { send(EP.CMD.beep, 'Beep'); };
+  $('copyLog').onclick = function () {
+    navigator.clipboard.writeText($('log').innerText).then(function () { log('Log copied'); });
+  };
+  if ('serial' in navigator) navigator.serial.addEventListener('disconnect', function (e) {
+    if (conn && conn.kind === 'serial' && conn.port === e.target) { log('Serial device unplugged', 'err'); conn = null; setState('not connected', 'err'); }
+  });
+  if ('usb' in navigator) navigator.usb.addEventListener('disconnect', function (e) {
+    if (conn && conn.kind === 'usb' && conn.device === e.device) { log('USB device unplugged', 'err'); conn = null; setState('not connected', 'err'); }
+  });
+
+  showEnv();
+  setState('not connected');
+  remembered();
+  log('Ready. Connect the printer, then run test A.');
+})();
+</script>
+</body>
+</html>
