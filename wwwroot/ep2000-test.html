@@ -12,6 +12,7 @@
   h1 { font-size: 22px; margin: 0 0 4px; }
   h2 { font-size: 16px; margin: 0 0 10px; }
   p.sub { margin: 0 0 16px; color: var(--muted); }
+  p.hint { margin: 0 0 10px; color: var(--muted); font-size: 14px; }
   section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:14px; }
   .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:8px; }
   label { color: var(--muted); font-size: 14px; }
@@ -49,6 +50,9 @@
 
   <section>
     <h2>2. Connect the printer</h2>
+    <p class="hint">Use <b>Web Serial</b> for either cable. The printer's own USB port is a virtual serial port and is
+      listed as <i>ESC/POS Printer EP-2000</i>; the RS-232 port needs a USB-serial adapter. Baud and flow control
+      matter only for the RS-232 cable.</p>
     <div class="row">
       <label>Baud <select id="baud">
         <option>115200</option><option>57600</option><option>38400</option><option>19200</option><option>9600</option>
@@ -60,8 +64,8 @@
       <button id="btnSerial">Connect over Web Serial</button>
     </div>
     <div class="row">
-      <span style="color:var(--muted);font-size:14px">The printer's own USB port:</span>
-      <button id="btnUsb">Connect over WebUSB</button>
+      <span style="color:var(--muted);font-size:14px">Fallback, only if Web Serial does not list the printer:</span>
+      <button id="btnUsb" class="secondary">Connect over WebUSB</button>
       <button id="btnDisconnect" class="secondary" disabled>Disconnect</button>
     </div>
     <div class="row" id="remembered"></div>
@@ -282,7 +286,7 @@ var EP = (function () {
     if (byte & 0x04) p.push('NO PAPER or COVER OPEN');
     if (byte & 0x08) p.push('print head overheated');
     if (byte & 0x20) p.push('AUTO-CUTTER BLOCKED');
-    if (byte & 0x40) p.push('paper near end');
+    if (byte & 0x40) p.push('paper near end (sensor warning only; printing continues)');
     if (byte & 0x02) p.push('no paper in presenter');
     return p.length ? p.join(', ') : 'ready (paper in, cover closed, cutter ok)';
   }
@@ -320,6 +324,12 @@ if (typeof module !== 'undefined') module.exports = EP;
     return out.join(' ') + (bytes.length > n ? ' …' : '');
   }
   function hex4(n) { return n === undefined ? '????' : ('000' + n.toString(16)).slice(-4); }
+  // The EP-2000's own USB port enumerates as a CDC ACM virtual serial port with this ID (firmware 1.85).
+  function isEpUsb(info) { return info.usbVendorId === 0xfff0 && info.usbProductId === 0x0100; }
+  function serialName(info) {
+    return isEpUsb(info) ? 'EP-2000 USB port (fff0:0100)' : 'adapter ' + hex4(info.usbVendorId) + ':' + hex4(info.usbProductId);
+  }
+  function statusClass(b) { return b & 0x24 ? 'err' : b & 0x4A ? 'warn' : 'ok'; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   function setState(text, cls) {
@@ -360,11 +370,12 @@ if (typeof module !== 'undefined') module.exports = EP;
       log('Could not open the port: ' + e.message + '. Is it open in another tab or app?', 'err');
       return;
     }
-    var info = port.getInfo();
+    var info = port.getInfo(), usb = isEpUsb(info);
     conn = { kind: 'serial', port: port, writer: port.writable.getWriter(), reader: null, paused: false, rx: [],
-             label: 'Web Serial ' + hex4(info.usbVendorId) + ':' + hex4(info.usbProductId) + ' @ ' + baud + ' baud' };
+             label: 'Web Serial ' + serialName(info) + (usb ? '' : ' @ ' + baud + ' baud') };
     readLoop(conn);
-    log('Connected: ' + conn.label + (flow === 'none' ? ', Xon/Xoff honoured' : ', RTS/CTS'), 'ok');
+    log('Connected: ' + conn.label + (usb ? ' (baud and flow control do not apply over USB)'
+                                          : flow === 'none' ? ', Xon/Xoff honoured' : ', RTS/CTS'), 'ok');
     setState(conn.label, 'ok');
   }
 
@@ -397,8 +408,8 @@ if (typeof module !== 'undefined') module.exports = EP;
       var port = await navigator.serial.requestPort();
       await openSerial(port);
     } catch (e) {
-      log('No serial port chosen (' + e.message + '). If the list was empty, this system does not recognise the ' +
-          'USB-serial adapter: try the printer\'s own USB port with WebUSB.', 'warn');
+      log('No serial port chosen (' + e.message + '). If the list was empty, this system has no driver for the ' +
+          'USB-serial adapter: plug in the printer\'s own USB port instead; it should be listed as ESC/POS Printer EP-2000.', 'warn');
     }
   }
 
@@ -426,9 +437,10 @@ if (typeof module !== 'undefined') module.exports = EP;
       try {
         await device.claimInterface(p.iface.interfaceNumber);
       } catch (e) {
-        log('Could not claim the interface: ' + e.message + '. The operating system\'s own printer driver holds it. ' +
-            'That is expected on Windows and desktop Linux. On ChromeOS it should work; if not, remove the printer ' +
-            'under Settings > Printers and replug it.', 'err');
+        log('Could not claim the interface: ' + e.message + '. The operating system\'s own driver holds it. ' +
+            (isEpUsb({ usbVendorId: device.vendorId, usbProductId: device.productId })
+              ? 'The EP-2000\'s USB port is a virtual serial port: disconnect and use Connect over Web Serial instead.'
+              : 'Try Connect over Web Serial instead.'), 'err');
         await device.close();
         return;
       }
@@ -495,7 +507,7 @@ if (typeof module !== 'undefined') module.exports = EP;
         return;
       }
       var b = conn.rx.shift();
-      log('Status byte 0x' + ('0' + b.toString(16)).slice(-2) + ': ' + EP.decodeStatus(b), b & 0x24 ? 'err' : 'ok');
+      log('Status byte 0x' + ('0' + b.toString(16)).slice(-2) + ': ' + EP.decodeStatus(b), statusClass(b));
     } else {
       if (!conn.inn) { log('This USB interface has no IN endpoint, so the printer cannot answer.', 'warn'); return; }
       if (!await send(EP.CMD.status, 'Status request')) return;
@@ -505,7 +517,7 @@ if (typeof module !== 'undefined') module.exports = EP;
       ]);
       if (!res || !res.data || !res.data.byteLength) { log('No answer over USB within 1.5 s.', 'warn'); return; }
       var sb = res.data.getUint8(0);
-      log('Status byte 0x' + ('0' + sb.toString(16)).slice(-2) + ': ' + EP.decodeStatus(sb), sb & 0x24 ? 'err' : 'ok');
+      log('Status byte 0x' + ('0' + sb.toString(16)).slice(-2) + ': ' + EP.decodeStatus(sb), statusClass(sb));
     }
   }
 
@@ -546,7 +558,7 @@ if (typeof module !== 'undefined') module.exports = EP;
       (await navigator.serial.getPorts()).forEach(function (port) {
         var i = port.getInfo(), b = document.createElement('button');
         b.className = 'secondary';
-        b.textContent = 'Reconnect serial ' + hex4(i.usbVendorId) + ':' + hex4(i.usbProductId);
+        b.textContent = 'Reconnect ' + serialName(i);
         b.onclick = function () { if (!conn) openSerial(port); };
         box.appendChild(b);
       });
