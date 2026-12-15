@@ -572,6 +572,36 @@ POST /__fault  {"clear":true}           → clear the fault
 drives the real `bg.sis.json` driver + HTTP transport against the emulator
 (receipt, storno, cash, reports, invoice, credit note, fault injection).
 
+## Testing without hardware — Eltrade device emulator
+
+`tools/eltrade-emulator.js` speaks the Eltrade ISL protocol of the `bg.ed.isl`
+driver over TCP, framing and all: it verifies checksums (NAK on a damaged
+request), answers a repeated sequence number with its previous answer, sends
+SYN before slow commands, and refuses what a device refuses with the status
+bit set (E401 syntax, E404 not allowed now, E301 no paper, ...). It keeps an
+open receipt, payments, the cash drawer, document numbers and the last
+receipt for the duplicate, and prints each receipt to the console.
+
+```bash
+npm run emulator:eltrade
+# or: PORT=8299 ELTRADE_EMU_SERIAL=ED999999 ELTRADE_EMU_FM=44999999 \
+#     ELTRADE_EMU_CONTROL_PORT=8300 npm run emulator:eltrade
+```
+
+Printer URI: `bg.ed.isl://<host>:8299`. The УНП must carry the emulator's
+serial (default `ED999999`, kept clear of real devices). With
+`ELTRADE_EMU_CONTROL_PORT` set:
+
+```text
+GET  /__state                     → cash, counters, open receipt, last receipts, reports
+POST /__fault  {"paper":true}     → also cover, clock, printer, paperLow; {"clear":true} clears
+POST /__inject {"nak":1}          → also garble, drop, syn: link trouble for the next requests
+```
+
+**Automated:** `test/drivers/eltrade.test.js` checks the driver on the wire
+against the emulator's device in memory; `test/integration/eltrade-emulator.test.js`
+goes through the HTTP API, the job queue and TCP.
+
 ## License
 
 Same as the original [ErpNet.FP](https://github.com/erpnet/ErpNet.FP) project.
