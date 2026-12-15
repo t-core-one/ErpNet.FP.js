@@ -568,6 +568,13 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
    * are taken before the payments instead of after. Neither can change between
    * the last item and the close, and a failure before the payments still
    * cancels the receipt, where a failure after them leaves it open.
+   *
+   * The early amount is trusted only when 0x4C reports this receipt — open,
+   * with exactly the sales just sent. The protocol calls its Amount "the sum
+   * from the last fiscal receipt", and comparing the payments with another
+   * receipt's total would cancel a good sale. Otherwise the payments are not
+   * checked in advance (the device's own answer to the last payment still
+   * is), and the amount is read after them, where ErpNet.FP reads it.
    */
   async _printFiscalDocument(doc, open, failCode) {
     const status = new DeviceStatusWithReceiptInfo();
@@ -585,6 +592,7 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
       status.FiscalMemorySerialNumber = await this._readFiscalMemorySerialNumber();
 
       const items = doc.Items || [];
+      let salesSent = 0;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         stage = `printing item ${i + 1}`;
@@ -593,15 +601,21 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
           case ItemType.FooterComment: break; // after the payments
           case ItemType.SurchargeAmount: await this._addSubtotalChangeAmount(Number(item.Amount) || 0); break;
           case ItemType.DiscountAmount: await this._addSubtotalChangeAmount(-(Number(item.Amount) || 0)); break;
-          default: await this._addSale(item); break;
+          default: await this._addSale(item); salesSent += 1; break;
         }
       }
 
       stage = 'reading the receipt amount';
       const receiptStatus = await this._readReceiptStatus();
-      status.ReceiptAmount = receiptStatus.amount == null ? 0 : receiptStatus.amount;
-      stage = 'checking that the payments cover the receipt';
-      this._assertCovered(receiptStatus.amount, doc.Payments);
+      const amountKnown = receiptStatus.open && receiptStatus.items === salesSent;
+      if (amountKnown) {
+        status.ReceiptAmount = receiptStatus.amount == null ? 0 : receiptStatus.amount;
+        stage = 'checking that the payments cover the receipt';
+        this._assertCovered(receiptStatus.amount, doc.Payments);
+      } else {
+        logger.warn(`Eltrade: 0x4C does not describe this receipt (open=${receiptStatus.open}, `
+          + `items=${receiptStatus.items}, sent ${salesSent}); payments not checked in advance`);
+      }
 
       stage = 'reading the date and time';
       status.ReceiptDateTime = parseDeviceDateTime(await this._request(CMD.GetDateTime));
@@ -621,6 +635,8 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
           status.addWarning('W409', `Footer comment not printed: ${e.message}`);
         }
       }
+
+      if (!amountKnown) status.ReceiptAmount = await this._getReceiptAmount(); // 0 when unreadable
 
       stage = 'closing the receipt';
       await this._closeReceipt();

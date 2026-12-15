@@ -456,6 +456,23 @@ describe('fiscal receipt', () => {
     expect(device.receipt).toBe(null);
   });
 
+  it('does not compare the payments with another receipt\'s total', async () => {
+    // Should a device answer 0x4C with the LAST receipt's figures while one is
+    // open, the early check must stand aside rather than cancel a good sale.
+    const device = new EltradeDevice();
+    const { printer } = await connect(device);
+    await printer.printReceipt({ UniqueSaleNumber: USN(1), Items: [sale('Голямо', 50)] });
+    device._receiptStatus = () => ({ text: '0,0001,+00005000,+00005000' });
+    device.commands.length = 0;
+    const result = await printer.printReceipt({
+      UniqueSaleNumber: USN(2), Items: [sale('Малко', 5)],
+      Payments: [{ PaymentType: PaymentType.Card, Amount: 5 }],
+    });
+    expect(result.Ok).toBe(true);
+    expect(sent(device)).toContainEqual(['0x35', '\tL5.00']);
+    expect(device.receipts.at(-1).subtotal).toBe(5);
+  });
+
   it('reports the device\'s own refusal code (no paper)', async () => {
     const device = new EltradeDevice();
     const { printer } = await connect(device);
