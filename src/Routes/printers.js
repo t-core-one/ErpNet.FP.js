@@ -28,6 +28,41 @@ function notReady(res) {
   return res.status(405).json({ error: 'Service not ready' });
 }
 
+/**
+ * The stored id a request's printer id refers to, matched case-insensitively.
+ *
+ * ErpNet.FP (.NET) names a detected printer by its serial number in lower
+ * case — ed342268 — and that is the id the POS configurations carry. This
+ * server keeps a detected printer under the serial as the device reports it
+ * (ED342268), and a configured one under whatever key appsettings.json gives
+ * it, so a POS moved over from the .NET server got 404 for a printer that was
+ * right there.
+ *
+ * Stored ids are not changed: an exact match always wins, so every id that
+ * worked before resolves to the same printer. Only an id with no exact match
+ * is compared case-insensitively, and only a single match is taken — two ids
+ * differing only in case stay apart, and the request gets the 404 it got
+ * before.
+ */
+export function resolvePrinterId(service, id) {
+  if (!service || typeof id !== 'string') return id;
+  const printers = service.printers || {};
+  const infos = service.printersInfo || {};
+  const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  if (has(printers, id) || has(infos, id)) return id;
+  const wanted = id.toLowerCase();
+  const matches = new Set(
+    [...Object.keys(printers), ...Object.keys(infos)].filter((key) => key.toLowerCase() === wanted)
+  );
+  return matches.size === 1 ? [...matches][0] : id;
+}
+
+// Every route below that names a printer gets the stored id.
+router.param('id', (req, res, next, id) => {
+  req.params.id = resolvePrinterId(getService(req), id);
+  next();
+});
+
 // GET /printers
 router.get('/', (req, res) => {
   const service = getService(req);
