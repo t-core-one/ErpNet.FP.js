@@ -8,6 +8,7 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "emulator": "node tools/sis-emulator.js",
+    "emulator:eltrade": "node tools/eltrade-emulator.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "check:version": "bash scripts/check-version-bump.sh origin/main HEAD",
