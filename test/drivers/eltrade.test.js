@@ -441,6 +441,43 @@ describe('fiscal receipt', () => {
     expect(device.cash).toBe(3);
   });
 
+  it('does not send a 0.00 payment line, which would leave the paid receipt open', async () => {
+    // Odoo 15 adds a 0.00 line when a payment method is tapped on a paid order.
+    const device = new EltradeDevice();
+    const { printer } = await connect(device);
+    device.commands.length = 0;
+    const result = await printer.printReceipt({
+      UniqueSaleNumber: USN(1), Items: [sale('Банер', 0.49)],
+      Payments: [
+        { PaymentType: PaymentType.Cash, Amount: 0.49 },
+        { PaymentType: PaymentType.Cash, Amount: 0 },
+      ],
+    });
+    expect(result.Ok).toBe(true);
+    expect(sent(device).filter(([cmd]) => cmd === '0x35')).toEqual([['0x35', '\tP0.49']]);
+    expect(device.receipt).toBe(null);
+    expect(device.receipts).toHaveLength(1);
+    expect(result.ReceiptNumber).toBe('0000001');
+  });
+
+  it('stops paying once the device answers R (paid in full), with W303 for the rest', async () => {
+    const device = new EltradeDevice();
+    const { printer } = await connect(device);
+    device.commands.length = 0;
+    const result = await printer.printReceipt({
+      UniqueSaleNumber: USN(1), Items: [sale('X', 3)],
+      Payments: [
+        { PaymentType: PaymentType.Card, Amount: 3 },
+        { PaymentType: PaymentType.Cash, Amount: 2 },
+      ],
+    });
+    expect(result.Ok).toBe(true);
+    expect(sent(device).filter(([cmd]) => cmd === '0x35')).toEqual([['0x35', '\tL3.00']]);
+    expect(result.Messages).toContainEqual(expect.objectContaining({ Type: 'warning', Code: 'W303' }));
+    expect(device.receipt).toBe(null);
+    expect(device.cash).toBe(0);
+  });
+
   it('cancels a short receipt before any payment, so nothing stays open', async () => {
     const device = new EltradeDevice();
     const { printer } = await connect(device);

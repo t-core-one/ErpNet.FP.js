@@ -516,7 +516,7 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
    * Amount change, F/E/I = refused. A short receipt cannot be closed, and on
    * this device it cannot be cancelled either once a payment is registered.
    */
-  async _pay(payments) {
+  async _pay(payments, status) {
     const payable = this._payableOnly(payments);
     if (payable.length === 0) {
       // Tab alone: the device takes whatever is due, in cash.
@@ -536,7 +536,25 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
       if (code === 'D' && i === payable.length - 1) {
         throw failure('E403', `The receipt is underpaid by ${rest == null ? '?' : Math.abs(rest).toFixed(2)}`);
       }
+      if (code === 'R' && i < payable.length - 1) {
+        // Paid in full. The device refuses any further payment and, a payment
+        // being registered, can no longer cancel: sending the rest would leave
+        // a paid receipt open on the device and block every later one.
+        const skipped = payable.slice(i + 1)
+          .map((p) => `${this.getPaymentTypeText(p.PaymentType)}${Number(p.Amount).toFixed(2)}`).join(', ');
+        if (status) status.addWarning('W303', `Payments not sent, the receipt was already paid in full: ${skipped}`);
+        return;
+      }
     }
+  }
+
+  /**
+   * As the shared driver, without zero amounts. Odoo adds a 0.00 line when a
+   * payment method is tapped on an order that is already paid; sent after the
+   * receipt is settled, the device refuses it and keeps the paid receipt open.
+   */
+  _payableOnly(payments) {
+    return super._payableOnly(payments).filter((p) => Math.round((Number(p.Amount) || 0) * 100) !== 0);
   }
 
   /**
@@ -623,7 +641,7 @@ export class BgEltradeIslFiscalPrinter extends BgIslFiscalPrinter {
 
       stage = 'paying';
       paying = true;
-      await this._pay(doc.Payments);
+      await this._pay(doc.Payments, status);
 
       for (const item of items) {
         if (item.Type !== ItemType.FooterComment) continue;
