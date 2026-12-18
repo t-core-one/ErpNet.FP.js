@@ -122,6 +122,9 @@ export class ServiceOptions {
     // picks a default outside the app dir (USN_STATE_PATH env, else
     // ~/.erpnet-fp/usn-state.json) so a redeploy cannot wipe it.
     this.UsnStatePath = '';
+    // Absolute path for the fiscal-document task results kept across restarts.
+    // Empty => TASK_STATE_PATH env, else task-results.json next to the УНП state.
+    this.TaskStatePath = '';
     this.ClockSync = new ClockSyncOptions();
     // Plain ESC/POS receipt printers served by /escpos (kitchen tickets,
     // pre-bills): { "<id>": { "Port": "/dev/serial/by-path/...", "BaudRate": 115200 } }.

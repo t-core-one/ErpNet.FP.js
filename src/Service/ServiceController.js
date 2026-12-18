@@ -1,4 +1,5 @@
 import { readFileSync } from 'fs';
+import { createHash } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../logger.js';
 
@@ -7,16 +8,102 @@ const { version: SERVER_VERSION } = JSON.parse(
 );
 import { Provider } from '../Provider/Provider.js';
 import { TaskStatus } from './TaskStatus.js';
-import { DEFAULT_TIMEOUT } from './PrintJob.js';
+import { DEFAULT_TIMEOUT, PrintJobAction } from './PrintJob.js';
 import { ServiceOptions, normalizeWebAccess } from '../Configuration/ServiceOptions.js';
 import { UsnRegister } from './UsnRegister.js';
+import { TaskStore, defaultTaskStatePath } from './TaskStore.js';
+import { DeviceStatus, StatusMessage, StatusMessageType } from '../Core/DeviceStatus.js';
 import { escPosPortsToExclude } from '../EscPos/EscPosPrinter.js';
 
 // How long a finished task's result is retained so a client that lost the poll
 // response can re-issue the SAME taskId and rejoin it instead of re-printing.
 // Idempotency depends on this: deleting on first read would let a lost-response
 // retry re-run the job and print a duplicate fiscal document.
-const TASK_RESULT_TTL_MS = 10 * 60 * 1000;
+export const TASK_RESULT_TTL_MS = 10 * 60 * 1000;
+
+// Jobs that put a fiscal record (or cash movement, or a voucher slip) on paper.
+// Their tasks are written to disk before the device is touched and again with
+// the device's answer, so a restart cannot turn "printed" into "unknown" - the
+// answer that makes a till send the same document again. Read-only jobs,
+// reports that only print and raw requests are left out.
+const DOCUMENT_KINDS = new Map([
+  [PrintJobAction.Receipt, 'receipt'],
+  [PrintJobAction.ReversalReceipt, 'storno receipt'],
+  [PrintJobAction.Invoice, 'invoice'],
+  [PrintJobAction.CreditNote, 'credit note'],
+  [PrintJobAction.Withdraw, 'cash withdrawal'],
+  [PrintJobAction.Deposit, 'cash deposit'],
+  [PrintJobAction.ServiceReceipt, 'service receipt'],
+  [PrintJobAction.ZReport, 'Z report'],
+]);
+
+// Sales carry their own УНП, so one УНП may be on one of them only. A storno or
+// credit note carries the ORIGINAL sale's УНП (Наредба Н-18, Прил.29 т.10) and
+// is never checked against it.
+const SALE_ACTIONS = new Set([PrintJobAction.Receipt, PrintJobAction.Invoice]);
+
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+// What makes two prints "the same sale": the kind of document, what was sold,
+// how it was paid and, for an invoice, who to.
+function saleFingerprint(action, doc) {
+  const basis = { action, Items: doc.Items || [], Payments: doc.Payments || [], Recipient: doc.Recipient || null };
+  return createHash('sha256').update(stableStringify(basis)).digest('hex').slice(0, 32);
+}
+
+function documentMeta(job) {
+  const kind = job && DOCUMENT_KINDS.get(job.action);
+  if (!kind) return null;
+  const doc = job.document || {};
+  const usn = typeof doc.UniqueSaleNumber === 'string' ? doc.UniqueSaleNumber.trim().toUpperCase() : '';
+  const sale = SALE_ACTIONS.has(job.action) && !!usn;
+  return { kind, usn, sale, fingerprint: sale ? saleFingerprint(job.action, doc) : null };
+}
+
+// Print-document drivers answer either flat (DeviceStatusWithReceiptInfo) or
+// nested ({ receiptInfo, deviceStatus }); cash jobs answer a flat DeviceStatus.
+function statusOf(result) {
+  return result && typeof result === 'object' ? (result.deviceStatus || result) : null;
+}
+
+function documentOk(result) {
+  const status = statusOf(result);
+  return !!status && !result.error && status.Ok === true;
+}
+
+function receiptInfoOf(result) {
+  return (result && (result.receiptInfo || result)) || {};
+}
+
+function money(n) {
+  return n == null || Number.isNaN(Number(n)) ? '?' : Number(n).toFixed(2);
+}
+
+function when(value) {
+  const d = value ? new Date(value) : null;
+  if (!d || Number.isNaN(d.getTime())) return '?';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function taskSummary(meta, job, result) {
+  const info = receiptInfoOf(result);
+  const doc = (job && job.document) || {};
+  let amount = info.ReceiptAmount;
+  if (amount == null || amount === 0) amount = doc.Amount != null ? doc.Amount : amount;
+  return {
+    kind: meta.kind,
+    usn: meta.usn || undefined,
+    amount: amount == null ? undefined : amount,
+    receiptNumber: info.ReceiptNumber || undefined,
+  };
+}
 
 export class ServiceController {
   constructor(configOptions) {
@@ -29,6 +116,7 @@ export class ServiceController {
     this._isProcessing = false;
     this._provider = null;
     this._usnRegister = null;
+    this._taskStore = null;
 
     this.serverId = this._ensureServerId();
   }
@@ -44,6 +132,33 @@ export class ServiceController {
       this._usnRegister = new UsnRegister({ statePath: this._configOptions.UsnStatePath });
     }
     return this._usnRegister;
+  }
+
+  // Lazily created like the УНП register; restoreTasks() loads it at start-up.
+  get taskStore() {
+    if (!this._taskStore) {
+      this._taskStore = new TaskStore({
+        statePath: this._configOptions.TaskStatePath || defaultTaskStatePath(this._configOptions.UsnStatePath),
+        ttlMs: TASK_RESULT_TTL_MS,
+      });
+    }
+    return this._taskStore;
+  }
+
+  // Put back the document tasks that were finished (or interrupted) before a
+  // restart, so taskinfo answers for them as it did before. Synchronous and run
+  // first in setup(), before any request can be served.
+  restoreTasks() {
+    try {
+      const restored = this.taskStore.load();
+      let n = 0;
+      for (const [taskId, task] of Object.entries(restored)) {
+        if (!this._tasks[taskId]) { this._tasks[taskId] = task; n += 1; }
+      }
+      if (n) logger.info(`Restored ${n} fiscal document task(s) from ${this.taskStore.statePath}`);
+    } catch (e) {
+      logger.error(`Could not restore fiscal document tasks: ${e.message}`);
+    }
   }
 
   // Allocate (or idempotently re-return) a УНП for a sale. Pure local
@@ -126,6 +241,7 @@ export class ServiceController {
   }
 
   async setup() {
+    this.restoreTasks();
     this.setupProvider();
 
     // Additive: always connect explicitly-configured printers (HTTP/SIS devices
@@ -265,16 +381,95 @@ export class ServiceController {
         if (!task) continue;
 
         task.status = TaskStatus.Running;
-        try {
-          task.result = await job.run();
-        } catch (e) {
-          task.result = { error: e.message };
+        const meta = documentMeta(job);
+        const answered = meta && meta.sale ? this._printedSaleAnswer(job, meta) : null;
+        if (answered) {
+          // The sale's УНП is already on a receipt: nothing goes to the device.
+          task.result = answered;
+        } else {
+          if (meta) this._saveTask(() => this.taskStore.recordRunning(job.taskId, { kind: meta.kind, usn: meta.usn || undefined }));
+          try {
+            task.result = await job.run();
+          } catch (e) {
+            task.result = { error: e.message };
+          }
+          if (meta && meta.sale && documentOk(task.result)) this._recordPrintedSale(job, meta, task.result);
         }
         task.status = TaskStatus.Finished;
         task.finishedAt = Date.now();
+        if (meta) {
+          this._saveTask(() => this.taskStore.recordFinished(
+            job.taskId, taskSummary(meta, job, task.result), task.result, task.finishedAt));
+        }
       }
     } finally {
       this._isProcessing = false;
+    }
+  }
+
+  // Never lets the bookkeeping fail a fiscal job: the document is on paper (or
+  // about to be) whether or not the file could be written.
+  _saveTask(write) {
+    try {
+      write();
+    } catch (e) {
+      logger.error(`Could not save fiscal task results: ${e.message}`);
+    }
+  }
+
+  /**
+   * One УНП, one receipt. If the sale's УНП is already on a printed receipt:
+   *  - the same sale sent again (same items, payments, recipient) gets the
+   *    ORIGINAL receipt's answer back, with a W801 warning - nothing prints;
+   *  - a different sale under that УНП is refused like a device rejection
+   *    (E801, nothing printed), so the till shows it and the sale can be rung up
+   *    again as a new order, which gets its own УНП.
+   * Returns null when the sale may print.
+   */
+  _printedSaleAnswer(job, meta) {
+    let rec;
+    try {
+      rec = this.usnRegister.printedSale(meta.usn);
+    } catch (e) {
+      // The guard is a safety net; an unreadable УНП state already stops new
+      // reservations, so do not also stop a sale that holds its number.
+      logger.error(`One-УНП-one-receipt check unavailable (${e.message}); printing ${meta.usn} unchecked`);
+      return null;
+    }
+    if (!rec) return null;
+    const earlier = `receipt ${rec.receiptNumber || '?'} (${money(rec.receiptAmount)}, ${when(rec.receiptDateTime || rec.printedAt)})`;
+    if (rec.fingerprint === meta.fingerprint && rec.resultJson) {
+      const result = JSON.parse(rec.resultJson);
+      const status = statusOf(result);
+      status.Messages = [...(status.Messages || []), new StatusMessage(StatusMessageType.Warning, 'W801',
+        `Already printed as ${earlier} under УНП ${meta.usn}; not printed again.`)];
+      logger.warn(`УНП ${meta.usn}: task ${job.taskId} re-sent the sale already on ${earlier}; answered with that receipt`);
+      return result;
+    }
+    const status = new DeviceStatus();
+    status.addError('E801', `УНП ${meta.usn} is already on ${earlier}. Nothing was printed: this sale differs `
+      + `from the one on that receipt. Ring it up as a new order, which gets its own УНП.`);
+    logger.warn(`УНП ${meta.usn}: refused task ${job.taskId}, a different sale under the УНП already on ${earlier}`);
+    return rec.nested ? { receiptInfo: {}, deviceStatus: status } : status;
+  }
+
+  _recordPrintedSale(job, meta, result) {
+    const info = receiptInfoOf(result);
+    try {
+      this.usnRegister.recordPrintedSale(meta.usn, {
+        taskId: job.taskId,
+        kind: meta.kind,
+        fingerprint: meta.fingerprint,
+        receiptNumber: info.ReceiptNumber || '',
+        receiptDateTime: info.ReceiptDateTime || null,
+        receiptAmount: info.ReceiptAmount == null ? null : info.ReceiptAmount,
+        printedAt: new Date().toISOString(),
+        nested: !!result.deviceStatus,
+        // One line in the pretty-printed state file; handed back on a re-send.
+        resultJson: JSON.stringify(result),
+      });
+    } catch (e) {
+      logger.error(`УНП ${meta.usn} printed (receipt ${info.ReceiptNumber || '?'}) but could not be recorded: ${e.message}`);
     }
   }
 
