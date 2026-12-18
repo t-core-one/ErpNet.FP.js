@@ -179,6 +179,42 @@ A green **initialized** / red **NOT initialized** badge reflects the fail-closed
 state, and a **Refresh УНП state** button re-reads it live. The panel is backed by
 `GET /printers/:id/usn`, so it does no device or backend I/O and works offline.
 
+## New: No second receipt after a restart
+
+On 18.12.2026 a shop Pi lost power a few minutes after printing a sale. The task
+table was only in memory, so afterwards `GET /printers/taskinfo` answered
+`unknown` for that receipt; the till sent the order again (changed into a
+different sale by then) under the same УНП, and the device printed a second
+receipt. Two things now stop that.
+
+**Task results survive a restart.** Tasks for documents that reach paper —
+receipt, storno receipt, invoice, credit note, deposit, withdrawal, service
+receipt, Z report — are written to `task-results.json` before the device is
+touched and again with its answer. At start-up they are loaded before the
+first request is served, so `taskinfo` answers as it did before the restart,
+for the same 10-minute retention. The file sits next to the УНП state
+(`TaskStatePath` in `appsettings.json`, else `TASK_STATE_PATH`, else the УНП
+state's directory). It is a cache: if it is unreadable the service starts
+with an empty table and keeps the bad file as `task-results.json.corrupt-<ms>`.
+
+A document the restart interrupted (sent to the device, no answer recorded)
+may or may not be on paper. Its task answers **`E802`** as a task error for the
+10-minute window, so a client that rejoins the task (same `taskId`) is told to
+check the device's last receipt instead of printing a copy. After the window
+the task is gone and a retry prints.
+
+**One УНП, one receipt.** When a receipt or invoice with a `UniqueSaleNumber`
+prints, the УНП is recorded in the УНП state (the last 1000 sales). Another
+receipt or invoice under that УНП is then not sent to the device:
+
+| Sent again | Answer |
+| --- | --- |
+| the same sale (same document type, items, payments, recipient) | the original receipt's answer, plus warning **`W801`** |
+| a different sale | a device-style rejection, error **`E801`**, naming the earlier receipt; ring the sale up as a new order, which gets its own УНП |
+
+Storno receipts and credit notes carry the original sale's УНП (Наредба Н-18,
+Прил.29 т.10) and are never checked or recorded.
+
 ## New: Invoice and credit note (invoice on the fiscal receipt)
 
 The service can print a **fiscal invoice** (фактура) or **credit note** (кредитно

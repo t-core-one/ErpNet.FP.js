@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import logger from '../logger.js';
+import { writeFileDurable } from '../Helpers/durableWrite.js';
 
 // УНП (Unique Sale Number) format per Наредба № Н-18/2006, Приложение №29 т.9:
 //   <FU serial: 2 letters + 6 digits> - <operator code: 4 alnum> - <7-digit sequence>
@@ -29,6 +30,13 @@ const STATE_VERSION = 2;
 // guard; Odoo caches the УНП and syncs it, so old keys can be forgotten).
 const MAX_ISSUED_PER_DEVICE = 5000;
 
+// How many printed sales to remember for the one-УНП-one-receipt guard. The
+// guard matters for a till that re-sends a sale minutes or hours later (after a
+// reload, a power cut, a print-server restart); a thousand covers days of
+// trading in the busiest shop while keeping this file - rewritten on every
+// reservation - small.
+const MAX_PRINTED = 1000;
+
 function pad7(n) {
   return String(n).padStart(7, '0');
 }
@@ -36,7 +44,7 @@ function pad7(n) {
 // Where the durable counter lives. Deliberately OUTSIDE the app/deploy dir so a
 // git pull, container rebuild or `npm ci` cannot wipe it. Precedence:
 // explicit config (UsnStatePath) > USN_STATE_PATH env > ~/.erpnet-fp/.
-function defaultStatePath() {
+export function defaultStatePath() {
   if (process.env.USN_STATE_PATH) return process.env.USN_STATE_PATH;
   let home = null;
   try {
@@ -72,6 +80,7 @@ export class UsnRegister {
   constructor(options = {}) {
     this._statePath = options.statePath || defaultStatePath();
     this._maxIssuedPerDevice = options.maxIssuedPerDevice || MAX_ISSUED_PER_DEVICE;
+    this._maxPrinted = options.maxPrinted || MAX_PRINTED;
     this._state = this._load();
   }
 
@@ -124,6 +133,14 @@ export class UsnRegister {
         `Restore it (a .bak sits next to it) or reseed the voucher numbers from Odoo.`
       );
     }
+    if (json.printed != null && (typeof json.printed !== 'object'
+        || !json.printed.byUsn || typeof json.printed.byUsn !== 'object' || !Array.isArray(json.printed.order))) {
+      // A guard cache, not a counter: losing it cannot repeat a number, so a bad
+      // section is dropped (loudly) instead of refusing to start the shop.
+      logger.error(`УНП state file ${this._statePath}: unreadable printed-sales section dropped; ` +
+        `the one-УНП-one-receipt guard starts empty.`);
+      delete json.printed;
+    }
     if (!json.version) json.version = STATE_VERSION;
     return json;
   }
@@ -141,34 +158,10 @@ export class UsnRegister {
     } catch (e) {
       logger.warn(`Could not write УНП state backup: ${e.message}`);
     }
-    // Durable atomic write: write temp → fsync the file → rename (atomic) →
-    // fsync the directory. rename alone gives atomicity but NOT durability; on
-    // a power loss (e.g. the RPi's SD card) an un-fsync'd write can roll back to
-    // stale content, and a later _load would resume from a lower counter and
-    // re-issue already-printed numbers. fsync closes that window.
-    const tmp = `${this._statePath}.tmp`;
-    const data = JSON.stringify(this._state, null, 2);
-    const fd = fs.openSync(tmp, 'w');
-    try {
-      fs.writeSync(fd, data);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, this._statePath);
-    // Make the rename (a directory metadata change) durable too.
-    try {
-      const dfd = fs.openSync(dir, 'r');
-      try {
-        fs.fsyncSync(dfd);
-      } finally {
-        fs.closeSync(dfd);
-      }
-    } catch (e) {
-      // Directory fsync is unsupported on some platforms/filesystems; the file
-      // fsync above already covers the common power-loss case.
-      logger.warn(`Could not fsync УНП state directory: ${e.message}`);
-    }
+    // Durable atomic write (temp + fsync + rename + dir fsync): an un-fsync'd
+    // write can roll back on a power loss, and a later _load would resume from a
+    // lower counter and re-issue already-printed numbers.
+    writeFileDurable(this._statePath, JSON.stringify(this._state, null, 2), 'УНП state');
   }
 
   _existingDevice(serial) {
@@ -681,5 +674,69 @@ export class UsnRegister {
       };
     };
     return { PKO: view('PKO'), RKO: view('RKO') };
+  }
+
+  // ─── Printed sales: one УНП, one receipt ───────────────────────────────────
+  //
+  // 7g.wine, Мечка, 18.12.2026: a till order printed at 17:19 (receipt 0015619,
+  // УНП DT408090-0020-0001035). The Pi lost power at about 17:25, the till still
+  // had the order open, it was changed into a different sale, and at 17:30 it
+  // was sent again with the same УНП. Nothing here remembered that this УНП was
+  // already on paper, so the device printed a second receipt (0015620) under it.
+  // Odoo kept the first sale and ignored the second; the shop's cash and the
+  // fiscal device disagreed by the second receipt's 42.00.
+  //
+  // The register now records each sale's УНП once its receipt has printed, so
+  // the queue can refuse to print another sale under it (see ServiceController).
+  // A storno carries the ORIGINAL sale's УНП (Наредба Н-18, Прил.29 т.10) and is
+  // never recorded or refused here.
+
+  /** The printed-sale record for a УНП, or null. */
+  printedSale(uniqueSaleNumber) {
+    const usn = String(uniqueSaleNumber || '').trim().toUpperCase();
+    const printed = this._state.printed;
+    if (!usn || !printed) return null;
+    return printed.byUsn[usn] || null;
+  }
+
+  /**
+   * Record that a sale with this УНП is on paper.
+   *
+   * The receipt has already printed when this runs, so a failed write must not
+   * turn into a failed sale: the caller logs it and carries on. The first
+   * record for a УНП wins - a second print under it is the very thing the guard
+   * exists to stop, and overwriting would hide the original.
+   */
+  recordPrintedSale(uniqueSaleNumber, record) {
+    const usn = String(uniqueSaleNumber || '').trim().toUpperCase();
+    if (!usn) return null;
+    if (!this._state.printed) this._state.printed = { byUsn: {}, order: [] };
+    const printed = this._state.printed;
+    if (printed.byUsn[usn]) {
+      logger.warn(`УНП ${usn} printed again (task ${record && record.taskId}); keeping the first record ` +
+        `(receipt ${printed.byUsn[usn].receiptNumber})`);
+      return printed.byUsn[usn];
+    }
+    printed.byUsn[usn] = { ...record };
+    printed.order.push(usn);
+    // Pruned before the write so the file never holds more than the cap.
+    const dropped = [];
+    while (printed.order.length > this._maxPrinted) {
+      const old = printed.order.shift();
+      dropped.push([old, printed.byUsn[old]]);
+      delete printed.byUsn[old];
+    }
+    try {
+      this._persist();
+    } catch (e) {
+      delete printed.byUsn[usn];
+      printed.order.pop();
+      for (const [old, rec] of dropped.reverse()) {
+        printed.order.unshift(old);
+        printed.byUsn[old] = rec;
+      }
+      throw e;
+    }
+    return printed.byUsn[usn];
   }
 }
