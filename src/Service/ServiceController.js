@@ -19,7 +19,9 @@ import { escPosPortsToExclude } from '../EscPos/EscPosPrinter.js';
 // response can re-issue the SAME taskId and rejoin it instead of re-printing.
 // Idempotency depends on this: deleting on first read would let a lost-response
 // retry re-run the job and print a duplicate fiscal document.
-export const TASK_RESULT_TTL_MS = 10 * 60 * 1000;
+// One hour: on 18.12.2026 a till re-sent a printed sale 10 min 55 s after the
+// print, just past the former 10 minutes.
+export const TASK_RESULT_TTL_MS = 60 * 60 * 1000;
 
 // Jobs that put a fiscal record (or cash movement, or a voucher slip) on paper.
 // Their tasks are written to disk before the device is touched and again with
