@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { ServiceController } from '../../src/Service/ServiceController.js';
+import { ServiceController, TASK_RESULT_TTL_MS } from '../../src/Service/ServiceController.js';
 import { ServiceOptions } from '../../src/Configuration/ServiceOptions.js';
 import { TaskStatus } from '../../src/Service/TaskStatus.js';
 
@@ -35,9 +35,16 @@ describe('ServiceController task retention (idempotent retry safety)', () => {
   it('sweeps a finished task only after the retention TTL', () => {
     const s = svc();
     s._tasks['fresh'] = { status: TaskStatus.Finished, result: {}, finishedAt: Date.now() };
-    s._tasks['stale'] = { status: TaskStatus.Finished, result: {}, finishedAt: Date.now() - 11 * 60 * 1000 };
+    s._tasks['stale'] = { status: TaskStatus.Finished, result: {}, finishedAt: Date.now() - TASK_RESULT_TTL_MS - 60 * 1000 };
     s.getTaskInfo('fresh'); // triggers a sweep
     expect(s.getTaskInfo('fresh').taskStatus).toBe(TaskStatus.Finished);
     expect(s.getTaskInfo('stale').taskStatus).toBe(TaskStatus.Unknown);
+  });
+
+  it('still answers a re-send 10 min 55 s after the print (the 18.12.2026 case)', () => {
+    const s = svc();
+    s._tasks['T3'] = { status: TaskStatus.Finished, result: { ok: true }, finishedAt: Date.now() - (10 * 60 + 55) * 1000 };
+    expect(s.getTaskInfo('T3').taskStatus).toBe(TaskStatus.Finished);
+    expect(TASK_RESULT_TTL_MS).toBe(60 * 60 * 1000);
   });
 });
