@@ -204,3 +204,61 @@ describe('a УНП already on a printed receipt', () => {
     expect(printer.printReceipt).toHaveBeenCalledTimes(2);
   });
 });
+
+// The tills start every document with asyncTimeout=0 and then poll
+// GET /printers/taskinfo until it says "finished" (plana_pos_fiscal
+// fiscal_service.js printTransaction; plana_fiscal_print on Odoo 15 alike).
+// The guard answers without touching the device, so the task is finished
+// before runAsync's own wait: runAsync must not then mark it "timeout", or the
+// till polls a task that never finishes and hangs on "printing".
+describe('the guard\'s answer through the till\'s asyncTimeout=0 path', () => {
+  const start = (c, printer, document, taskId) =>
+    c.runAsync(new PrintJob({ printer, action: PrintJobAction.Receipt, document, taskId, asyncTimeout: 0 }));
+
+  async function poll(c, taskId) {
+    for (let i = 0; i < 100; i++) {
+      const t = c.getTaskInfo(taskId);
+      if (t.taskStatus === 'finished') return t;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return c.getTaskInfo(taskId);
+  }
+
+  it('the same sale re-sent (W801) finishes, with the original receipt', async () => {
+    const c = controller();
+    const printer = device();
+    await start(c, printer, first(), 'T-0001');
+    expect((await poll(c, 'T-0001')).taskStatus).toBe('finished');
+    delete c._tasks['T-0001']; // retention over, or a restart before the till asked again
+
+    expect(await start(c, printer, first(), 'T-0001')).toEqual({ taskId: 'T-0001' });
+    const t = await poll(c, 'T-0001');
+    expect(t.taskStatus).toBe('finished');
+    expect(tillReads(t.result)).toMatchObject({ ok: true, receiptNumber: '0015619', warnings: ['W801'] });
+    expect(printer.printReceipt).toHaveBeenCalledOnce();
+  });
+
+  it('a different sale under a printed УНП (E801) finishes as a rejection', async () => {
+    const c = controller();
+    const printer = device();
+    await start(c, printer, first(), 'T-0001');
+    await poll(c, 'T-0001');
+
+    await start(c, printer, changed(), 'T-0001-E1');
+    const t = await poll(c, 'T-0001-E1');
+    expect(t.taskStatus).toBe('finished');
+    expect(tillReads(t.result).deviceRejected).toBe(true);
+    expect(printer.printReceipt).toHaveBeenCalledOnce();
+  });
+
+  it('a printing task is still reported as running until the device answers', async () => {
+    const c = controller();
+    const printer = device();
+    let release;
+    printer.printReceipt.mockImplementationOnce(() => new Promise((r) => { release = () => r(printed('0015619', 61.6)); }));
+    await start(c, printer, first(), 'T-0001');
+    expect(c.getTaskInfo('T-0001').taskStatus).not.toBe('finished');
+    release();
+    expect((await poll(c, 'T-0001')).taskStatus).toBe('finished');
+  });
+});
