@@ -346,7 +346,12 @@ export class ServiceController {
       await new Promise(r => setTimeout(r, 50));
     }
 
-    if (this._tasks[taskId]) this._tasks[taskId].status = TaskStatus.Timeout;
+    // Never over a finished task. The one-УНП guard answers without touching the
+    // device, so with asyncTimeout=0 (how the tills start every document) the
+    // task is already finished here; calling it "timeout" left it unfinished for
+    // good and the till polled it forever.
+    const task = this._tasks[taskId];
+    if (task && task.status !== TaskStatus.Finished) task.status = TaskStatus.Timeout;
     return { taskId };
   }
 
