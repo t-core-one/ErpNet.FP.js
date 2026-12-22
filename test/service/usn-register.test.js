@@ -374,3 +374,42 @@ describe('UsnRegister cash-voucher numbers (ПКО / РКО)', () => {
     expect(reserve(reg, 'RKO', 'a')).toMatchObject({ voucherNumber: '07000001', reused: false });
   });
 });
+
+describe('UsnRegister printed sales (one УНП, one receipt)', () => {
+  const USN = 'DT970048-0001-0000001';
+
+  it('remembers a printed sale across a restart and keeps the first record', () => {
+    const reg = make();
+    reg.recordPrintedSale(USN, { taskId: 'a', receiptNumber: '0000001', receiptAmount: 3 });
+    reg.recordPrintedSale(USN, { taskId: 'b', receiptNumber: '0000002', receiptAmount: 4 });
+    expect(make().printedSale(USN)).toMatchObject({ taskId: 'a', receiptNumber: '0000001' });
+    expect(make().printedSale('DT970048-0001-0000002')).toBeNull();
+  });
+
+  it('keeps only the most recent printed sales', () => {
+    const reg = make({ maxPrinted: 2 });
+    for (const n of [1, 2, 3]) reg.recordPrintedSale(`DT970048-0001-000000${n}`, { receiptNumber: `${n}` });
+    reg.recordPrintedSale('DT970048-0001-0000004', { receiptNumber: '4' }); // persists the pruned list
+    const again = make();
+    expect(again.printedSale('DT970048-0001-0000001')).toBeNull();
+    expect(again.printedSale('DT970048-0001-0000002')).toBeNull();
+    expect(again.printedSale('DT970048-0001-0000004')).toMatchObject({ receiptNumber: '4' });
+  });
+
+  it('drops a damaged printed-sales section instead of refusing to start (it is a guard, not a counter)', () => {
+    fs.writeFileSync(statePath, JSON.stringify({ version: 2, devices: {}, printed: 'oops' }));
+    const reg = make();
+    expect(reg.printedSale(USN)).toBeNull();
+    reg.recordPrintedSale(USN, { receiptNumber: '1' });
+    expect(make().printedSale(USN)).toMatchObject({ receiptNumber: '1' });
+  });
+
+  it('rolls back the record when the write fails', () => {
+    const reg = make();
+    const persist = reg._persist;
+    reg._persist = () => { throw new Error('disk full'); };
+    expect(() => reg.recordPrintedSale(USN, { receiptNumber: '1' })).toThrow(/disk full/);
+    reg._persist = persist;
+    expect(reg.printedSale(USN)).toBeNull();
+  });
+});
