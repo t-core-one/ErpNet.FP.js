@@ -467,6 +467,14 @@ export class BgZfpFiscalPrinter extends BgFiscalPrinter {
     await this._sendCommand(CMD.Payment, iconv.encode(str, 'cp1251'));
   }
 
+  /**
+   * Number and time of the receipt just closed, from its QR data.
+   *
+   * Runs only after CloseReceipt succeeded, so the receipt is in fiscal memory.
+   * A failed read is a warning, never an error: a till told "failed" sends the
+   * sale again and the device prints a second fiscal receipt for it (see
+   * BgIslFiscalPrinter._getLastReceiptInfo for the Ruse case of 24.12.2026).
+   */
   async _getLastReceiptInfo() {
     const status = new DeviceStatusWithReceiptInfo();
     try {
@@ -480,7 +488,11 @@ export class BgZfpFiscalPrinter extends BgFiscalPrinter {
         if (parts.length >= 5) status.ReceiptAmount = parseFloat(parts[4]) || 0;
       }
     } catch (e) {
-      status.addError('E010', e.message);
+      status.FiscalMemorySerialNumber = (this.info && this.info.FiscalMemorySerialNumber) || '';
+      status.ReceiptDateTime = new Date();
+      status.addWarning('W011', 'The receipt is printed and closed in fiscal memory, but its number '
+        + `could not be read (${e.message}). Do not print the sale again; take the number from `
+        + `the device's last receipt.`);
     }
     return status;
   }

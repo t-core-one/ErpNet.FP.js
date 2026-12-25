@@ -548,26 +548,64 @@ export class BgIslFiscalPrinter extends BgFiscalPrinter {
     return 0;
   }
 
+  /**
+   * Number and time of the document just closed.
+   *
+   * Runs only after the close command succeeded, so the receipt IS in fiscal
+   * memory and on paper. Nothing read here may turn it into a failure: a till
+   * told "failed" sends the sale again, and the device prints a second fiscal
+   * receipt for one sale. A read that fails is a warning on a printed receipt.
+   *
+   * 7g.wine, Ruse, 24.12.2026 13:02: the paper ran out during the close of
+   * receipt 12939. The X driver rightly took the close as done, but the paper-out
+   * bits were still set when the clock was read, the read was refused, and the
+   * sale was reported as E010. After the paper change the till sent it again
+   * and the device printed receipt 12940 for the same 31.20 sale.
+   */
   async _getLastReceiptInfo(closeResponse) {
     const status = new DeviceStatusWithReceiptInfo();
+    // FM serial is already known from device detection
+    status.FiscalMemorySerialNumber = (this.info && this.info.FiscalMemorySerialNumber) || '';
+
+    // The number first: it is what a till needs to find the receipt, and on the
+    // Datecs X family it comes from the close response with no device command.
+    // How it is obtained is family-specific, so drivers can override it.
     try {
-      // FM serial is already known from device detection
-      status.FiscalMemorySerialNumber = this.info.FiscalMemorySerialNumber || '';
-
-      // Get current printer date/time (format: "dd-MM-yy HH:mm:ss" or "dd.MM.yy HH:mm:ss")
-      const dtResp = await this._sendCommand(CMD.GetDateTime, null);
-      const dtStr = iconv.decode(dtResp || Buffer.alloc(0), 'cp1251').trim();
-      const m = dtStr.match(/(\d{2})[-.](\d{2})[-.](\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
-      if (m) {
-        status.ReceiptDateTime = new Date(2000 + parseInt(m[3], 10), parseInt(m[2], 10) - 1,
-          parseInt(m[1], 10), parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10));
-      }
-
-      // Get receipt number. How that is obtained is family-specific, so it
-      // goes through a method the drivers can override.
       status.ReceiptNumber = await this._getLastDocumentNumber(closeResponse);
     } catch (e) {
-      status.addError('E010', e.message);
+      logger.warn(`Receipt closed but its number could not be read: ${e.message}`);
+      status.addWarning('W011', 'The receipt is printed and closed in fiscal memory, but its number '
+        + `could not be read (${e.message}). Do not print the sale again; take the number from `
+        + `the device's last receipt.`);
+    }
+
+    // Then the device clock (format "dd-MM-yy HH:mm:ss" or "dd.MM.yy HH:mm:ss").
+    // A device that still reports a printer condition (paper out) refuses the
+    // read but usually sends the time with the refusal, so that is used too.
+    let dtData = null;
+    let dtError = null;
+    try {
+      dtData = await this._sendCommand(CMD.GetDateTime, null);
+    } catch (e) {
+      dtError = e;
+      dtData = e && e.responseData;
+    }
+    const dtStr = iconv.decode(dtData || Buffer.alloc(0), 'cp1251').trim();
+    const m = dtStr.match(/(\d{2})[-.](\d{2})[-.](\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
+    if (m) {
+      status.ReceiptDateTime = new Date(2000 + parseInt(m[3], 10), parseInt(m[2], 10) - 1,
+        parseInt(m[1], 10), parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10));
+    }
+    if (dtError) {
+      logger.warn(`Receipt ${status.ReceiptNumber || '?'} closed; the clock read after it was refused: ${dtError.message}`);
+      if (m) {
+        status.addWarning('W010', `The receipt is printed; the device reported a condition after it `
+          + `(${dtError.message}). Check the printer before the next sale.`);
+      } else {
+        status.ReceiptDateTime = new Date();
+        status.addWarning('W010', `The receipt is printed, but the device clock could not be read `
+          + `(${dtError.message}); the receipt time is this server's. Check the printer before the next sale.`);
+      }
     }
     return status;
   }
