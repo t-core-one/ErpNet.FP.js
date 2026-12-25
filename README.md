@@ -215,6 +215,22 @@ receipt or invoice under that УНП is then not sent to the device:
 Storno receipts and credit notes carry the original sale's УНП (Наредба Н-18,
 Прил.29 т.10) and are never checked or recorded.
 
+**A closed receipt is printed.** Once the device has accepted the close, the
+receipt is in fiscal memory, so nothing read after it can fail the document:
+
+| Read after the close fails | Answer |
+| --- | --- |
+| the device clock | printed, warning **`W010`**; the time the device sent with its refusal, else this server's time |
+| the receipt number | printed, warning **`W011`**, number empty; take it from the device's last receipt |
+
+Both are written to the Pi log too. Before this, on 24.12.2026 a Datecs FP-700X
+ran out of paper while closing a receipt: the close went through, the clock read
+after it was refused because of the paper-out status, the sale was answered
+`E010`, and after the paper change the till sent it again and the device
+printed a second receipt for the same sale. It is now answered as printed, so
+the till does not send it again. A till that does send it again gets the
+`W801` answer above.
+
 ## New: Invoice and credit note (invoice on the fiscal receipt)
 
 The service can print a **fiscal invoice** (фактура) or **credit note** (кредитно
